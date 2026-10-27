@@ -1,0 +1,48 @@
+{
+  "timestamp": "2026-10-27T18:44:09.910Z",
+  "description": "Controlled local fixture; model-generated filename versus reuse of a simulated-demonstration skill; Chrome warm and order alternated. Not a real Classroom or human demonstration.",
+  "samples": [
+    {
+      "trial": 1,
+      "method": "baseline",
+      "elapsedMs": 3313,
+      "correct": true,
+      "modelCalls": 1
+    },
+    {
+      "trial": 1,
+      "method": "reuse",
+      "elapsedMs": 101,
+      "correct": true,
+      "modelCalls": 0
+    },
+    {
+      "trial": 2,
+      "method": "reuse",
+      "elapsedMs": 112,
+      "correct": true,
+      "modelCalls": 0
+    },
+    {
+      "trial": 2,
+      "method": "baseline",
+      "elapsedMs": 1472,
+      "correct": true,
+      "modelCalls": 1
+    },
+    {
+      "trial": 3,
+      "method": "baseline",
+      "elapsedMs": 1085,
+      "correct": true,
+      "modelCalls": 1
+    },
+    {
+      "trial": 3,
+      "method": "reuse",
+      "elapsedMs": 91,
+      "correct": true,
+      "modelCalls": 0
+    }
+  ]
+}

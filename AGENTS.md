@@ -1,0 +1,3 @@
+# Agent project instructions
+
+The product operates websites through their visible browser UI, never through direct site APIs, hidden endpoints, service connectors, or replayed HTTP calls. Model APIs, Windows APIs, and local filesystem operations are allowed. Do not print or commit credentials, browser profiles, or private data. Distinguish fixtures, unverified implementations, and real-world results. Keep learned skills separate from seeded workflows; verify effects and use current page state. Stop and cancellation must remain available. This is a prototype; avoid unnecessary security-infrastructure work.
