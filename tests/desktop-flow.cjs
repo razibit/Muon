@@ -9,7 +9,7 @@ fs.writeFileSync(path.join(profile, 'muon-settings.json'), JSON.stringify({activ
 (async()=>{
  let app;
  try {
-  app=await electron.launch({executablePath:require('electron'),args:[root],env:{...process.env,MUON_TEST_INSTANCE:'1',MUON_TEST_USER_DATA:profile,AGENT_TEST:'1'}});
+   app=await electron.launch({executablePath:require('electron'),args:[root,'--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream'],env:{...process.env,MUON_TEST_INSTANCE:'1',MUON_TEST_USER_DATA:profile,AGENT_TEST:'1'}});
   let main, mascot, audio;
   for(let i=0;i<100;i++){
    const windows=app.windows();
@@ -57,20 +57,30 @@ fs.writeFileSync(path.join(profile, 'muon-settings.json'), JSON.stringify({activ
   assert.ok(Math.abs(actual.x-original.x+30)<=2 && Math.abs(actual.y-original.y+25)<=2);
   assert.equal(saved.volume,0);
   await main.evaluate(()=>window.agent.call('setModelKey',{key:''}));
+  await main.getByRole('button',{name:'Conversation',exact:true}).click();
+  await main.getByRole('button',{name:'Talk to Muon',exact:true}).waitFor();
   await mascot.getByRole('button',{name:'Talk to Muon'}).click();
   await main.waitForFunction(()=>window.muon.state().then(s=>s.phase==='error'));
   await main.getByRole('alert').waitFor();
+  await main.getByRole('button',{name:'Stop task'}).first().click();
+  await main.getByText('Task cancelled. Ready for a new instruction.').waitFor();
+  await main.getByRole('button',{name:'Talk to Muon',exact:true}).click();
+  await main.waitForFunction(()=>window.muon.state().then(s=>s.phase==='error'));
+  await main.evaluate(()=>window.muon.pause());
+  await main.waitForFunction(()=>window.muon.state().then(s=>s.phase==='muted'));
+  await main.getByRole('button',{name:'Talk to Muon',exact:true}).click();
+  await main.waitForFunction(()=>window.muon.state().then(s=>s.phase==='error'));
   const fakeKey='muon-test-only-key-53ad';
   await main.evaluate(key=>window.muon.saveKey(key),fakeKey);
   assert.ok(!fs.readFileSync(path.join(profile,'muon-model-key.bin')).includes(Buffer.from(fakeKey)));
   await app.close(); app=null;
-  app=await electron.launch({executablePath:require('electron'),args:[root],env:{...process.env,MUON_TEST_INSTANCE:'1',MUON_TEST_USER_DATA:profile,AGENT_TEST:'1'}});
+   app=await electron.launch({executablePath:require('electron'),args:[root,'--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream'],env:{...process.env,MUON_TEST_INSTANCE:'1',MUON_TEST_USER_DATA:profile,AGENT_TEST:'1'}});
   const restarted=await app.firstWindow();
   await restarted.waitForFunction(()=>window.muon && window.muon.state().then(s=>s.workerReady));
   const restored=await restarted.evaluate(()=>window.muon.state());
   assert.equal(restored.settings.volume,0);
   assert.deepEqual(restored.settings.mascotPosition,saved.mascotPosition);
-  console.log('PASS: separate windows, settings, minimize, close, restore, missing-key voice error, encrypted key and restart persistence');
+  console.log('PASS: separate windows, settings, minimize, close, restore, Talk after stop and pause, voice error handling, encrypted key and restart persistence');
   console.log('Screenshots:',profile);
  }catch(e){console.error(e);process.exitCode=1;}finally{if(app)await app.close().catch(()=>{});}
 })();

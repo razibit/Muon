@@ -41,9 +41,9 @@ test('a command runner exit rejects the active command while the agent worker st
  if(!fs.existsSync(fallback)){t.skip('Windows PowerShell is not installed at its standard path');return;}
  const worker=launch({MUON_PWSH_PATH:path.join(os.tmpdir(),'muon-no-pwsh.exe'),MUON_WINDOWS_POWERSHELL_PATH:fallback});t.after(()=>worker.close());
  await worker.ready;
- const running=worker.call('command',{command:'Start-Sleep -Seconds 5'});
+ const running=worker.call('command',{command:'Start-Sleep -Seconds 5'}).then(value=>({value}),error=>({error}));
  await new Promise(resolve=>setTimeout(resolve,300));
  await worker.call('stop');
- await assert.rejects(running,/Command worker stopped/);
+ const cancelled=await running;assert.match(cancelled.error?.message||'',/Command worker stopped/);
  assert.ok((await worker.call('state')).skills);
 });

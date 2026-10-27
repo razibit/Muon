@@ -12,7 +12,7 @@ if(!instanceLocked)app.quit();
 let mainWindow:BrowserWindow|null=null, mascot:BrowserWindow|null=null, audioHost:BrowserWindow|null=null,tray:Tray|null=null,worker:ChildProcess|null=null;
 let quitting=false,settings:MuonSettings={...defaults},phase:VoiceState='idle',taskStatus='Ready',hasQuestion=false,workerReady=false,audioReady=false,wakeReady=false,paused=false;
 let voiceQueue:string[]=[],ring:string[]=[],audioTimer:NodeJS.Timeout|null=null,connectionTimer:NodeJS.Timeout|null=null,idleTimer:NodeJS.Timeout|null=null,mascotSaveTimer:NodeJS.Timeout|null=null;
-let startupKey:string|undefined;let captureActive=false;let devices:any={microphones:[],speakers:[]};let reconnects=0;let explicitlyStopping=false;
+let startupKey:string|undefined;let captureActive=false,activeCaptureId='';let captureWaiter:{requestId:string;resolve:()=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout}|null=null;let devices:any={microphones:[],speakers:[]};let reconnects=0;let explicitlyStopping=false,voiceLifecycle=0,stoppingTask:Promise<void>|null=null;
 let workerStarting:Promise<void>|null=null,workerFailures=0;
 const pending=new Map<string,{resolve:(v:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
 const settingsFile=()=>path.join(app.getPath('userData'),'muon-settings.json');
@@ -26,6 +26,16 @@ function emitAudio(type:string,data:any={}){if(audioHost&&!audioHost.isDestroyed
 function state(voiceState:VoiceState,detail?:string){phase=voiceState;emitMascot();emitMain('muonState',{phase,taskStatus,hasQuestion,detail:detail||''});}
 function clearTimers(){if(audioTimer)clearInterval(audioTimer);if(connectionTimer)clearTimeout(connectionTimer);if(idleTimer)clearTimeout(idleTimer);audioTimer=null;connectionTimer=null;idleTimer=null;}
 function fire(op:string,args:any={}){if(worker&&worker.connected)worker.send({id:'',op,args});}
+function rejectCaptureWaiter(error:Error){const waiter=captureWaiter;if(!waiter)return;captureWaiter=null;clearTimeout(waiter.timer);waiter.reject(error);}
+function captureMicrophone(waitForReady=false):Promise<void>{
+ const requestId=randomUUID();activeCaptureId=requestId;captureActive=false;
+ if(!waitForReady){emitAudio('capture',{deviceId:settings.microphoneId,requestId});return Promise.resolve();}
+ return new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>{if(captureWaiter?.requestId!==requestId)return;captureWaiter=null;activeCaptureId='';captureActive=false;emitAudio('stopCapture');reject(new Error('Microphone did not start. Check microphone permission and the selected input device, then try again.'));},12000);
+  captureWaiter={requestId,resolve,reject,timer};emitAudio('capture',{deviceId:settings.microphoneId,requestId});
+ });
+}
+function stopMicrophone(){activeCaptureId='';captureActive=false;rejectCaptureWaiter(new Error('Voice start was cancelled.'));emitAudio('stopCapture');}
 function startWorker():Promise<void>{
  if(worker&&worker.connected&&workerReady)return Promise.resolve();if(workerStarting)return workerStarting;
  workerReady=false;
@@ -40,7 +50,7 @@ function startWorker():Promise<void>{
   if(m.event==='ready'){workerReady=true;workerFailures=0;if(!settled){settled=true;clearTimeout(startupTimer);resolve();}emitMain('ready',true);fire('voiceConfigure',{pauseMs:settings.pauseMs,endPhrases:settings.endPhrases,voiceId:settings.voiceId});if(audioReady)fire('audioHostReady',{ready:true});if(audioReady&&settings.activation==='wake'&&!paused)startWake().catch(showError);return;}
   if(m.event==='voicePlayback'){emitAudio('play',{...m.data,speakerId:settings.speakerId,volume:settings.volume});return;}
   if(m.event==='voiceCancelPlayback'){emitAudio('stopPlayback');return;}
-  if(m.event==='wakeReady'){wakeReady=true;if(phase==='wake')emitAudio('capture',{deviceId:settings.microphoneId});return;}
+  if(m.event==='wakeReady'){wakeReady=true;if(phase==='wake')captureMicrophone().catch(showError);return;}
   if(m.event==='wakeDetected'){if(phase==='wake'&&!paused)beginVoice('wake').catch(showError);return;}
   if(m.event==='wakeError'){wakeReady=false;if(phase==='wake'){emitAudio('stopCapture');captureActive=false;state('error',String(m.data));}emitMain('warning',String(m.data));return;}
   if(m.event==='voice'&&m.data==='listening'){if(phase!=='connecting')return;reconnects=0;if(connectionTimer)clearTimeout(connectionTimer);connectionTimer=null;state('listening');startPump();armIdle();}
@@ -59,31 +69,46 @@ function startWorker():Promise<void>{
  });workerStarting=workerStarting.finally(()=>{workerStarting=null;});return workerStarting;
 }
 async function call(op:string,args:any={}):Promise<any>{if(!worker||!workerReady){if(workerFailures>=3)workerFailures=0;try{await startWorker();}catch(e){workerFailures++;throw e;}}const target=worker;if(!target?.connected)throw new Error('Agent worker is not connected.');const id=randomUUID();return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pending.delete(id);reject(new Error('Operation timed out.'));},120000);pending.set(id,{resolve,reject,timer});try{target.send({id,op,args},error=>{if(error){clearTimeout(timer);pending.delete(id);reject(new Error('Could not send request to agent worker: '+error.message));}});}catch(error:any){clearTimeout(timer);pending.delete(id);reject(error);}});}
-function showError(error:any){clearTimers();voiceQueue=[];fire('voiceStop');fire('wakeStop');emitAudio('stopCapture');captureActive=false;state('error',String(error?.message||error));emitMain('warning',String(error?.message||error));}
+function showError(error:any){voiceLifecycle++;clearTimers();voiceQueue=[];fire('voiceStop');fire('wakeStop');stopMicrophone();state('error',String(error?.message||error));emitMain('warning',String(error?.message||error));}
 function clearIdle(){if(idleTimer)clearTimeout(idleTimer);idleTimer=null;}
 function armIdle(){clearIdle();idleTimer=setTimeout(()=>{if(phase==='listening')finishTurn().catch(showError);},25000);}
 async function startWake(){
  clearTimers();voiceQueue=[];ring=[];wakeReady=false;
- if(settings.activation!=='wake'||paused){emitAudio('stopCapture');captureActive=false;state(paused?'muted':'idle');return;}
+ if(settings.activation!=='wake'||paused){stopMicrophone();state(paused?'muted':'idle');return;}
  if(!audioReady||!workerReady)return;
  state('wake');fire('voiceConfigure',{pauseMs:settings.pauseMs,endPhrases:settings.endPhrases,voiceId:settings.voiceId});await call('wakeStart',{sensitivity:settings.wakeSensitivity});
 }
 async function beginVoice(trigger:'tap'|'wake'|'retry'){
- if(!audioReady)throw new Error('Audio input is still starting. Please try again shortly.');if(!workerReady)await startWorker();
+ if(stoppingTask)await stoppingTask;const lifecycle=voiceLifecycle;
+ if(!audioReady)throw new Error('Audio input is still starting. Please try again shortly.');if(!workerReady)await startWorker();if(lifecycle!==voiceLifecycle)return;
  if(phase==='processing'||phase==='speaking'||phase==='connecting'||phase==='listening')return;
  if(trigger!=='retry')reconnects=0;paused=false;clearTimers();explicitlyStopping=false;
  const buffered=trigger==='wake'?ring.slice(-10):[];ring=[];voiceQueue=buffered;fire('wakeStop');wakeReady=false;state('connecting');
- emitAudio('capture',{deviceId:settings.microphoneId});
- fire('voiceConfigure',{pauseMs:settings.pauseMs,endPhrases:settings.endPhrases,voiceId:settings.voiceId});
- await call('voiceStart');connectionTimer=setTimeout(()=>{if(phase==='connecting')showError(new Error('Voice connection timed out.'));},25000);
+ try{
+  await captureMicrophone(true);if(lifecycle!==voiceLifecycle)return;
+  fire('voiceConfigure',{pauseMs:settings.pauseMs,endPhrases:settings.endPhrases,voiceId:settings.voiceId});
+  await call('voiceStart');if(lifecycle!==voiceLifecycle){fire('voiceStop');return;}
+  connectionTimer=setTimeout(()=>{if(phase==='connecting')showError(new Error('Voice connection timed out.'));},25000);
+ }catch(error){if(lifecycle===voiceLifecycle)throw error;}
 }
 function startPump(){if(audioTimer)clearInterval(audioTimer);audioTimer=setInterval(()=>{if(!['listening','processing','speaking'].includes(phase))return;const frame=voiceQueue.shift();if(frame)fire('voiceAudio',{base64:frame});},80);}
 async function finishTurn(){
- clearTimers();voiceQueue=[];explicitlyStopping=true;await call('voiceStop');explicitlyStopping=false;
- if(settings.activation==='wake'&&!paused)await startWake();else {emitAudio('stopCapture');captureActive=false;state(paused?'muted':'idle');}
+ const lifecycle=++voiceLifecycle;clearTimers();voiceQueue=[];explicitlyStopping=true;await call('voiceStop');if(lifecycle!==voiceLifecycle)return;explicitlyStopping=false;
+ if(settings.activation==='wake'&&!paused)await startWake();else {stopMicrophone();state(paused?'muted':'idle');}
 }
-async function pauseListening(){paused=true;clearTimers();voiceQueue=[];ring=[];explicitlyStopping=true;fire('wakeStop');await call('voiceStop');emitAudio('stopCapture');captureActive=false;state('muted');}
-async function stopTask(){clearTimers();voiceQueue=[];ring=[];explicitlyStopping=true;emitAudio('stopPlayback');await call('stop');if(settings.activation==='wake'&&!paused){explicitlyStopping=false;await startWake();}else{emitAudio('stopCapture');captureActive=false;state(paused?'muted':'idle');}}
+async function pauseListening(){paused=true;const lifecycle=++voiceLifecycle;clearTimers();voiceQueue=[];ring=[];explicitlyStopping=true;fire('wakeStop');stopMicrophone();await call('voiceStop');if(lifecycle===voiceLifecycle)state('muted');}
+function stopTask():Promise<void>{
+ if(stoppingTask)return stoppingTask;
+ voiceLifecycle++;clearTimers();voiceQueue=[];ring=[];explicitlyStopping=true;emitAudio('stopPlayback');stopMicrophone();
+ const task=(async()=>{
+  await call('stop');taskStatus='Ready';emitMascot();
+  if(settings.activation==='wake'&&!paused){explicitlyStopping=false;await startWake();}
+  else state(paused?'muted':'idle');
+  const message=paused?'Task cancelled. Listening is paused; click Talk to resume.':phase==='error'?'Task cancelled. Muon needs attention before it can listen.':phase==='wake'?'Task cancelled. Say “Hey Muon” or click Talk to continue.':'Task cancelled. Ready for a new instruction.';
+  emitMain('taskCancelled',{message});
+ })();stoppingTask=task;
+ task.finally(()=>{if(stoppingTask===task)stoppingTask=null;}).catch(()=>{});return task;
+}
 function updateMenu(){
  const items:Electron.MenuItemConstructorOptions[]=[{label:'Open Muon',click:()=>showMain()},{label:'Settings',click:()=>showMain('settings')},{type:'separator'},{label:'Talk',click:()=>beginVoice('tap').catch(showError)},{label:'Pause listening',click:()=>pauseListening().catch(showError)},{label:'Stop task',click:()=>stopTask().catch(showError)},{type:'separator'},{label:'Quit',click:()=>{quitting=true;app.quit();}}];
  tray?.setContextMenu(Menu.buildFromTemplate(items));return Menu.buildFromTemplate(items);
@@ -109,7 +134,7 @@ function registerIpc(){
  session.defaultSession.setPermissionRequestHandler((_wc,permission,callback)=>callback(permission==='media'||permission==='speaker-selection'));
  ipcMain.handle('agent:call',(_e,op,args)=>call(op,args));
  ipcMain.handle('agent:choose',async(_e,kind)=>{const r=await dialog.showOpenDialog(mainWindow!,{properties:kind==='folder'?['openDirectory']:['openFile']});return r.canceled?'':r.filePaths[0];});
- ipcMain.handle('muon:state',()=>({settings,phase,taskStatus,hasQuestion,workerReady,audioReady,devices}));
+ ipcMain.handle('muon:state',()=>({settings,phase,taskStatus,hasQuestion,workerReady,audioReady,captureActive,devices}));
  ipcMain.handle('muon:settings',async(_e,patch:Partial<MuonSettings>)=>{
   const before=settings;const next=sanitizeSettings({...settings,...patch});
   if(next.startOnLogin!==before.startOnLogin){const options:any={openAtLogin:next.startOnLogin};if(!app.isPackaged){options.path=process.execPath;options.args=[app.getAppPath()];}app.setLoginItemSettings(options);const observed=app.getLoginItemSettings(options);if(observed.openAtLogin!==next.startOnLogin)throw new Error('Windows could not update startup behavior.');}
@@ -131,10 +156,11 @@ function registerIpc(){
  audioHost?.webContents.on('render-process-gone',(_e,details)=>{audioReady=false;captureActive=false;emitMain('warning',`Audio component stopped (${details.reason}).`);});
  ipcMain.on('muon:audio-devices',(e,data)=>{if(e.sender===audioHost?.webContents){devices=data;emitMain('devices',data);}});
  ipcMain.on('muon:audio-notice',(e,message)=>{if(e.sender===audioHost?.webContents)emitMain('warning',String(message));});
- ipcMain.on('muon:audio-error',(e,message)=>{if(e.sender!==audioHost?.webContents)return;captureActive=false;showError(new Error(String(message)));});
- ipcMain.on('muon:audio-capture',(e,active)=>{if(e.sender===audioHost?.webContents)captureActive=!!active;});
- ipcMain.on('muon:audio-frame',(e,base64:string)=>{
-  if(e.sender!==audioHost?.webContents||typeof base64!=='string'||base64.length>12000)return;
+ ipcMain.on('muon:audio-error',(e,value)=>{if(e.sender!==audioHost?.webContents)return;const requestId=String(value?.requestId||''),message=String(value?.message||'Microphone unavailable.');if(requestId&&requestId!==activeCaptureId)return;const waiter=captureWaiter;if(waiter&&waiter.requestId===requestId){captureWaiter=null;clearTimeout(waiter.timer);activeCaptureId='';captureActive=false;waiter.reject(new Error(message));return;}captureActive=false;showError(new Error(message));});
+ ipcMain.on('muon:audio-capture',(e,value)=>{if(e.sender!==audioHost?.webContents)return;const active=!!value?.active,requestId=String(value?.requestId||'');if(requestId!==activeCaptureId)return;captureActive=active;if(active&&captureWaiter?.requestId===requestId){const waiter=captureWaiter;captureWaiter=null;clearTimeout(waiter.timer);waiter.resolve();}});
+ ipcMain.on('muon:audio-frame',(e,value)=>{
+  if(e.sender!==audioHost?.webContents||typeof value?.base64!=='string'||value.base64.length>12000||String(value.requestId||'')!==activeCaptureId)return;
+  const base64=value.base64;
   if(phase==='wake'&&wakeReady){ring.push(base64);if(ring.length>10)ring.shift();fire('wakeAudio',{base64});return;}
   if(['connecting','listening','processing','speaking'].includes(phase)){
    const value=phase==='processing'||phase==='speaking'?Buffer.alloc(Buffer.from(base64,'base64').length).toString('base64'):base64;

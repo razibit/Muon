@@ -5,7 +5,7 @@ function Mic(){return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 function Mascot(){
  const [phase,setPhase]=useState('idle'),[question,setQuestion]=useState(false);
  useEffect(()=>{window.muon.state().then(s=>{setPhase(s.phase);setQuestion(s.hasQuestion)}).catch(()=>{});return window.muon.onState(s=>{setPhase(s.phase);setQuestion(s.hasQuestion)});},[]);
- const status=phase==='wake'?'Wake word on':phase==='listening'?'Listening':phase==='connecting'?'Connecting':phase==='processing'?'Thinking':phase==='speaking'?'Speaking':phase==='muted'?'Paused':phase==='error'?'Attention needed':'Ready';
+ const status=phase==='wake'?'Wake word on':phase==='listening'?'Listening':phase==='connecting'?'Connecting':phase==='processing'?'Thinking':phase==='speaking'?'Speaking':phase==='muted'?'Paused':phase==='error'?'Attention needed':'Voice ready';
  return <div className={'mascot '+phase} onContextMenu={e=>{e.preventDefault();window.muon.menu();}}>
   <div className="mascot-drag" onDoubleClick={()=>window.muon.open()} title="Drag Muon"><div className="halo"/><img src="./muon-mascot.png" alt="" draggable={false}/></div>
   <span className={'status-dot '+phase} title={status} aria-label={status}/>
