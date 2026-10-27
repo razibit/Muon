@@ -1,0 +1,4 @@
+const test=require('node:test');const assert=require('node:assert/strict');const {stripWakePhrase,parseEndPhrase}=require('../dist/worker/voice.cjs');
+test('wake phrase is removed only at the start',()=>{assert.equal(stripWakePhrase('Hey Muon, open Chrome'),'open Chrome');assert.equal(stripWakePhrase('tell me about Muon'),'tell me about Muon')});
+test('standalone confirmations require an earlier command',()=>{assert.deepEqual(parseEndPhrase('','yeah',['yeah']),{text:'yeah',commit:false});assert.deepEqual(parseEndPhrase('open Chrome','yeah',['yeah']),{text:'open Chrome',commit:true})});
+test('go in a normal sentence is not consumed',()=>{assert.deepEqual(parseEndPhrase('','search for go',['go','go ahead']),{text:'search for go',commit:false});assert.deepEqual(parseEndPhrase('','open Chrome, go ahead',['go ahead']),{text:'open Chrome',commit:true})});

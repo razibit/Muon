@@ -1,4 +1,4 @@
-import json, sys, time, threading, os, ctypes
+import json, sys, time, threading, os, ctypes, tempfile, base64
 import pythoncom
 import win32gui, win32process
 
@@ -10,7 +10,7 @@ def monitor():
  while True:
   try:
    h=win32gui.GetForegroundWindow(); title=win32gui.GetWindowText(h)
-   if h and (h,title)!=last and title and 'Learning Agent' not in title:
+   if h and (h,title)!=last and title and 'Learning Agent' not in title and 'Muon' not in title:
     _,pid=win32process.GetWindowThreadProcessId(h)
     send({'event':'foreground','data':{'timestamp':time.time(),'window':title[:160],'pid':pid,'source':'uncertain'}}); last=(h,title)
   except Exception: pass
@@ -32,6 +32,32 @@ def handle(op, a):
  if op=='ping': return {'ok':True}
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
+ if op=='voices':
+  import win32com.client
+  pythoncom.CoInitialize()
+  try:
+   voice=win32com.client.Dispatch('SAPI.SpVoice')
+   return [{'id':token.Id,'name':token.GetDescription()} for token in voice.GetVoices()]
+  finally: pythoncom.CoUninitialize()
+ if op=='synthesize':
+  import win32com.client
+  pythoncom.CoInitialize()
+  tmp=None
+  try:
+   voice=win32com.client.Dispatch('SAPI.SpVoice')
+   voice_id=str(a.get('voiceId',''))
+   if voice_id:
+    matches=[token for token in voice.GetVoices() if token.Id==voice_id]
+    if not matches: raise RuntimeError('Selected Windows voice is unavailable')
+    voice.Voice=matches[0]
+   f=tempfile.NamedTemporaryFile(prefix='muon-speech-',suffix='.wav',delete=False);tmp=f.name;f.close()
+   stream=win32com.client.Dispatch('SAPI.SpFileStream');stream.Open(tmp,3,False);voice.AudioOutputStream=stream
+   try: voice.Speak(str(a.get('text',''))[:2000])
+   finally: stream.Close()
+   with open(tmp,'rb') as audio: return {'wav':base64.b64encode(audio.read()).decode('ascii')}
+  finally:
+   if tmp and os.path.exists(tmp): os.unlink(tmp)
+   pythoncom.CoUninitialize()
  if op=='speak':
   import win32com.client
   pythoncom.CoInitialize()

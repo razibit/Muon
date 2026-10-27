@@ -1,0 +1,76 @@
+const { _electron: electron } = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const root = path.resolve(__dirname, '..');
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'muon-desktop-'));
+fs.writeFileSync(path.join(profile, 'muon-settings.json'), JSON.stringify({activation:'click'}));
+(async()=>{
+ let app;
+ try {
+  app=await electron.launch({executablePath:require('electron'),args:[root],env:{...process.env,MUON_TEST_INSTANCE:'1',MUON_TEST_USER_DATA:profile,AGENT_TEST:'1'}});
+  let main, mascot, audio;
+  for(let i=0;i<100;i++){
+   const windows=app.windows();
+   for(const w of windows){const title=await w.title().catch(()=> '');if(title==='Muon')main=w;if(title==='Muon mascot')mascot=w;if(title==='Muon audio')audio=w;}
+   if(main&&mascot&&audio)break;
+   await new Promise(r=>setTimeout(r,100));
+  }
+  assert.ok(main&&mascot&&audio,'all three windows exist');
+  await main.getByRole('heading',{name:'Conversation'}).waitFor();
+  await mascot.getByRole('button',{name:'Talk to Muon'}).waitFor();
+  await main.waitForFunction(()=>window.muon.state().then(s=>s.workerReady&&s.audioReady),null,{timeout:30000});
+  const initial=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().map(w=>({title:w.getTitle(),visible:w.isVisible(),bounds:w.getBounds(),resizable:w.isResizable(),always:w.isAlwaysOnTop()})));
+  assert.ok(initial.find(w=>w.title==='Muon').resizable);
+  assert.ok(initial.find(w=>w.title==='Muon mascot').visible&&initial.find(w=>w.title==='Muon mascot').always);
+  assert.ok(!initial.find(w=>w.title==='Muon audio').visible);
+  await main.getByRole('button',{name:'Settings',exact:true}).click();
+  await main.getByLabel('End-of-speech pause').selectOption('1500');
+  await main.getByLabel('Voice volume').fill('0');
+  await main.getByLabel('Ending phrases').fill('go ahead, do it');
+  await main.getByRole('button',{name:'Save',exact:true}).click();
+  await main.waitForFunction(()=>window.muon.state().then(s=>s.settings.pauseMs===1500&&s.settings.volume===0&&s.settings.endPhrases.join(',')==='go ahead,do it'));
+  await main.screenshot({path:path.join(profile,'settings.png')});
+  await main.getByRole('button',{name:'Conversation',exact:true}).click();
+  await main.screenshot({path:path.join(profile,'conversation.png')});
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon').minimize());
+  await new Promise(r=>setTimeout(r,500));
+  let state=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().map(w=>({title:w.getTitle(),visible:w.isVisible()})));
+  assert.equal(state.find(w=>w.title==='Muon').visible,false);
+  assert.equal(state.find(w=>w.title==='Muon mascot').visible,true);
+  assert.equal(await mascot.locator('body').innerText(),'');
+  await mascot.evaluate(()=>window.muon.open('settings'));
+  await main.getByRole('heading',{name:'Settings'}).waitFor();
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon').close());
+  await new Promise(r=>setTimeout(r,300));
+  state=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().map(w=>({title:w.getTitle(),visible:w.isVisible()})));
+  assert.equal(state.find(w=>w.title==='Muon').visible,false);
+  await mascot.evaluate(()=>window.muon.open());
+  await main.getByRole('heading',{name:'Settings'}).waitFor();
+  const original=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon mascot').getBounds());
+  await app.evaluate(({BrowserWindow},p)=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon mascot').setPosition(p.x,p.y),{x:original.x-30,y:original.y-25});
+  await new Promise(r=>setTimeout(r,750));
+  const saved=JSON.parse(fs.readFileSync(path.join(profile,'muon-settings.json'),'utf8'));
+  const actual=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon mascot').getBounds());
+  assert.deepEqual(saved.mascotPosition,{x:actual.x,y:actual.y});
+  assert.ok(Math.abs(actual.x-original.x+30)<=2 && Math.abs(actual.y-original.y+25)<=2);
+  assert.equal(saved.volume,0);
+  await main.evaluate(()=>window.agent.call('setModelKey',{key:''}));
+  await mascot.getByRole('button',{name:'Talk to Muon'}).click();
+  await main.waitForFunction(()=>window.muon.state().then(s=>s.phase==='error'));
+  await main.getByRole('alert').waitFor();
+  const fakeKey='muon-test-only-key-53ad';
+  await main.evaluate(key=>window.muon.saveKey(key),fakeKey);
+  assert.ok(!fs.readFileSync(path.join(profile,'muon-model-key.bin')).includes(Buffer.from(fakeKey)));
+  await app.close(); app=null;
+  app=await electron.launch({executablePath:require('electron'),args:[root],env:{...process.env,MUON_TEST_INSTANCE:'1',MUON_TEST_USER_DATA:profile,AGENT_TEST:'1'}});
+  const restarted=await app.firstWindow();
+  await restarted.waitForFunction(()=>window.muon && window.muon.state().then(s=>s.workerReady));
+  const restored=await restarted.evaluate(()=>window.muon.state());
+  assert.equal(restored.settings.volume,0);
+  assert.deepEqual(restored.settings.mascotPosition,saved.mascotPosition);
+  console.log('PASS: separate windows, settings, minimize, close, restore, missing-key voice error, encrypted key and restart persistence');
+  console.log('Screenshots:',profile);
+ }catch(e){console.error(e);process.exitCode=1;}finally{if(app)await app.close().catch(()=>{});}
+})();

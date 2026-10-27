@@ -7,6 +7,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
 import WebSocket from 'ws';
 import { Skill, inferRename, renderFilename, checkSource, estimateMetaCost, backgroundBudgetAllows } from './core';
+import { parseEndPhrase } from './voice';
 
 type Msg={id:string;op:string;args?:any};
 const root=process.env.AGENT_ROOT || process.cwd(), dataDir=process.env.AGENT_DATA || path.join(root,'user-data');
@@ -21,17 +22,54 @@ let teaching:{mode:'file'|'browser';id:string;goal:string;folder:string;before:S
 type Snapshot={name:string;size:number;mtime:number};
 const nativePending=new Map<string,{resolve:(x:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
 let nativeBuffer='';
-let shell:ChildProcessWithoutNullStreams|null=null,shellBuffer='';
+let wakeProcess:ChildProcessWithoutNullStreams|null=null,audioHostReady=false,voiceEpoch=0;
+let turnTimer:NodeJS.Timeout|null=null,turnText='',voicePauseMs=900,endPhrases=['go ahead','go','yeah','do something'],selectedVoice='';
+const voiceCompletedTurns=new Set<string>();
+const playbackPending=new Map<string,{resolve:()=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
+function startWake(sensitivity:string){
+ if(wakeProcess)stopWake();const model=process.env.MUON_WAKE_MODEL||path.join(root,'models','vosk-model-small-en-us-0.15');let wakeBuffer='';
+ const proc=spawn('python',['-u',path.join(root,'python','wake.py'),model,sensitivity],{cwd:root,windowsHide:true});wakeProcess=proc;
+ proc.stdout.on('data',chunk=>{if(wakeProcess!==proc)return;wakeBuffer+=chunk.toString();let i;while((i=wakeBuffer.indexOf('\n'))>=0){const line=wakeBuffer.slice(0,i);wakeBuffer=wakeBuffer.slice(i+1);try{const event=JSON.parse(line);if(event.event==='ready')emit('wakeReady',true);else if(event.event==='wake')emit('wakeDetected',true);else if(event.event==='error')emit('wakeError',String(event.message||'Wake detector unavailable'));}catch{}}});
+ proc.stderr.on('data',()=>{});proc.on('error',()=>{if(wakeProcess!==proc)return;wakeProcess=null;emit('wakeError','Local wake detector could not start.');});proc.on('exit',code=>{if(wakeProcess!==proc)return;wakeProcess=null;if(code!==0)emit('wakeError','Local wake detector stopped.');});return {starting:true};
+}
+function stopWake(){const proc=wakeProcess;wakeProcess=null;if(proc){proc.stdin.end();setTimeout(()=>{if(proc.exitCode===null)proc.kill();},1000).unref();}}
+function clearVoiceTurn(){if(turnTimer)clearTimeout(turnTimer);turnTimer=null;turnText='';voiceCompletedTurns.clear();}
+
+let shell:ChildProcessWithoutNullStreams|null=null,shellBuffer='',shellStarting:Promise<ChildProcessWithoutNullStreams>|null=null;
 const shellPending=new Map<string,{resolve:(x:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
 let shellQueue=Promise.resolve<any>(null);
-function spawnShell(){
- shell=spawn('pwsh.exe',['-NoLogo','-NoProfile','-NonInteractive','-Command',fs.readFileSync(path.join(root,'python','command-worker.ps1'),'utf8')],{cwd:root,windowsHide:true});
- shell.stdout.on('data',chunk=>{shellBuffer+=chunk.toString();let n;while((n=shellBuffer.indexOf('\n'))>=0){const line=shellBuffer.slice(0,n);shellBuffer=shellBuffer.slice(n+1);try{const msg=JSON.parse(line),p=shellPending.get(msg.id);if(p){clearTimeout(p.timer);shellPending.delete(msg.id);p.resolve(msg);}}catch{}}});
- shell.stderr.on('data',()=>{});shell.on('exit',()=>{for(const p of shellPending.values()){clearTimeout(p.timer);p.reject(new Error('Command worker stopped'));}shellPending.clear();shell=null;});
+function powerShellCandidates(){
+ const fallback=process.env.MUON_WINDOWS_POWERSHELL_PATH||path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+ const preferred=process.env.MUON_PWSH_PATH||'pwsh.exe';
+ return [...new Set([preferred,fallback])];
 }
-function commandRun(command:string,directory:string){
+function failShell(proc:ChildProcessWithoutNullStreams,error:Error){
+ if(shell&&shell!==proc)return;shell=null;
+ for(const p of shellPending.values()){clearTimeout(p.timer);p.reject(error);}shellPending.clear();
+}
+function spawnShell():Promise<ChildProcessWithoutNullStreams>{
+ if(shell&&!shell.killed&&shell.exitCode===null)return Promise.resolve(shell);if(shellStarting)return shellStarting;
+ const script=fs.readFileSync(path.join(root,'python','command-worker.ps1'),'utf8'),candidates=powerShellCandidates();
+ const attempt=(index:number):Promise<ChildProcessWithoutNullStreams>=>new Promise((resolve,reject)=>{
+  const executable=candidates[index];let started=false,finished=false;
+  const proc=spawn(executable,['-NoLogo','-NoProfile','-NonInteractive','-Command',script],{cwd:root,windowsHide:true});
+  const fail=(error:Error)=>{if(finished)return;finished=true;if(shell===proc)shell=null;
+   if(!started&&(error as NodeJS.ErrnoException).code==='ENOENT'&&index+1<candidates.length){attempt(index+1).then(resolve,reject);return;}
+   if(!started&&(error as NodeJS.ErrnoException).code==='ENOENT')reject(new Error('PowerShell is unavailable. Install PowerShell or Windows PowerShell to run local commands.'));
+   else {failShell(proc,new Error('Command worker stopped unexpectedly.'));reject(error);}
+  };
+  proc.once('spawn',()=>{if(finished)return;started=true;shell=proc;shellBuffer='';
+   proc.stdout.on('data',chunk=>{shellBuffer+=chunk.toString();let n;while((n=shellBuffer.indexOf('\n'))>=0){const line=shellBuffer.slice(0,n);shellBuffer=shellBuffer.slice(n+1);try{const msg=JSON.parse(line),p=shellPending.get(msg.id);if(p){clearTimeout(p.timer);shellPending.delete(msg.id);p.resolve(msg);}}catch{}}});
+   proc.stderr.on('data',()=>{});proc.stdin.on('error',error=>fail(error));
+   proc.on('error',error=>fail(error));proc.on('exit',code=>{if(shell===proc)shell=null;failShell(proc,new Error(`Command worker stopped${code===null?'':` (code ${code})`}.`));});resolve(proc);
+  });
+  proc.once('error',fail);
+ });
+ shellStarting=attempt(0).finally(()=>{shellStarting=null;});return shellStarting;
+}
+async function commandRun(command:string,directory:string){
  if(!command||/https?:|\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|start-bitstransfer|net\.webclient)\b/i.test(command))return Promise.reject(new Error('Only local commands are supported. Website access must use the browser UI.'));
- const job=()=>new Promise((resolve,reject)=>{if(!shell)spawnShell();const id=randomUUID();const timer=setTimeout(()=>{shellPending.delete(id);shell?.kill();reject(new Error('Command timed out; worker restarted.'));},20000);shellPending.set(id,{resolve,reject,timer});shell!.stdin.write(JSON.stringify({id,command,directory})+'\n');});
+ const job=async()=>{const child=await spawnShell();return new Promise((resolve,reject)=>{const id=randomUUID();const timer=setTimeout(()=>{shellPending.delete(id);child.kill();reject(new Error('Command timed out; worker restarted.'));},20000);shellPending.set(id,{resolve,reject,timer});try{child.stdin.write(JSON.stringify({id,command,directory})+'\n',error=>{if(error){const pending=shellPending.get(id);if(pending){clearTimeout(pending.timer);shellPending.delete(id);pending.reject(new Error('Command worker stopped unexpectedly.'));}}});}catch(error:any){clearTimeout(timer);shellPending.delete(id);reject(new Error(error?.message||'Command worker stopped unexpectedly.'));}});};
  const result=shellQueue.then(job,job);shellQueue=result.catch(()=>null);return result;
 }
 function persist(){const f=path.join(dataDir,'memory.sqlite');const tmp=f+'.tmp';fs.writeFileSync(tmp,Buffer.from(db.export()));fs.renameSync(tmp,f);}
@@ -155,7 +193,14 @@ async function browserTask(text:string){
  }catch(e:any){record('episode',{taskId,outcome:'failed',tool:'browser-plan',error:String(e.message),latencyMs:Date.now()-start});throw e;}finally{activeAbort=null;busy=false;}
 }
 const replySchema={type:'object',additionalProperties:false,required:['reply'],properties:{reply:{type:'string'}}};
-async function say(text:string){speaking=true;emit('voiceSpeaking',true);try{await nativeCall('speak',{text},60000);}finally{speaking=false;emit('voiceSpeaking',false);}}
+async function say(text:string){
+ speaking=true;emit('voiceSpeaking',true);const epoch=voiceEpoch;
+ try{
+  if(!audioHostReady){await nativeCall('speak',{text},60000);return;}
+  const audio=await nativeCall('synthesize',{text,voiceId:selectedVoice},60000);if(epoch!==voiceEpoch)return;
+  const id=randomUUID();await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>{playbackPending.delete(id);reject(new Error('Audio playback timed out'));},60000);playbackPending.set(id,{resolve,reject,timer});emit('voicePlayback',{id,wav:audio.wav});});
+ }finally{speaking=false;emit('voiceSpeaking',false);}
+}
 async function chat(text:string){
  const norm=text.trim().toLowerCase().replace(/[.!?]+$/,'');
  if(/^(?:please )?(?:run|execute|start)(?: the| this| selected| learned| saved| skill| workflow| now)*$/.test(norm)||/^(?:please )?rename (?:this |the )?(?:file|document)$/.test(norm)){
@@ -173,7 +218,26 @@ async function backgroundLearning(){
  if(typeof h.goal!=='string'||typeof h.question!=='string'||!h.goal||!h.question)return;pendingQuestion={id:randomUUID(),taskId:randomUUID(),goal:h.goal.slice(0,200),question:h.question.slice(0,300),events};record('hypothesis',{id:pendingQuestion.id,goal:pendingQuestion.goal,question:pendingQuestion.question,events,source:'uncertain-observation'});emit('question',pendingQuestion);
  }catch(e:any){if(e.name!=='AbortError')emit('warning','Background learning could not interpret an observation.');}finally{if(backgroundAbort===controller)backgroundAbort=null;}
 }
-function startVoice(){if(voice)throw new Error('Voice is already active.');if(!process.env.MODEL_API_KEY)throw new Error('Meta API key not configured.');const ws=new WebSocket('wss://api.meta.ai/v1/asr/realtime',{handshakeTimeout:20000});voice=ws;voiceRequested=true;ws.on('open',()=>{ws.send(JSON.stringify({authorization:{accessToken:`Bearer ${process.env.MODEL_API_KEY}`},audioEncoding:'PCM_24KHZ',model:'muse-voice-transcribe-1.0',mode:'ENDPOINTING'}));});ws.on('message',data=>{try{const e=JSON.parse(data.toString());if(e.sessionId)emit('voice','listening');if(e.type==='transcript')emit('transcript',{text:e.transcript,final:e.final});if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){speaking=true;emit('voiceSpeaking',true);emit('utterance',e.transcript);chat(e.transcript).catch(err=>emit('warning',err.message)).finally(()=>{speaking=false;emit('voiceSpeaking',false);});}if(e.type==='error')emit('warning',`Voice service error: ${String(e.message||'unknown')}`);}catch{}});ws.on('error',()=>emit('warning','Voice connection failed.'));ws.on('close',()=>{if(voice===ws)voice=null;emit('voice','stopped');});return {starting:true};}
+function startVoice(){
+ if(voice)throw new Error('Voice is already active.');if(!process.env.MODEL_API_KEY)throw new Error('Meta API key not configured.');
+ const ws=new WebSocket('wss://api.meta.ai/v1/asr/realtime',{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;
+ const commit=()=>{if(turnTimer)clearTimeout(turnTimer);turnTimer=null;const text=turnText.trim();turnText='';if(!text||!voiceRequested||epoch!==voiceEpoch||speaking)return;completed.clear();activeTurns.clear();turnOrder.clear();
+  speaking=true;emit('voiceProcessing',true);emit('utterance',text);
+  dispatch('chat',{text}).catch(err=>{if(epoch===voiceEpoch)emit('warning',err.message);}).finally(()=>{if(epoch!==voiceEpoch)return;speaking=false;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
+ };
+ ws.on('open',()=>{ws.send(JSON.stringify({authorization:{accessToken:`Bearer ${process.env.MODEL_API_KEY}`},audioEncoding:'PCM_24KHZ',model:'muse-voice-transcribe-1.0',mode:'ENDPOINTING'}));});
+ ws.on('message',data=>{try{if(epoch!==voiceEpoch)return;const e=JSON.parse(data.toString());
+  if(e.sessionId)emit('voice','listening');
+  if(e.type==='speechStart'){const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
+  if(e.type==='speechEnd'){activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
+  if(e.type==='transcript')emit('transcript',{text:e.transcript,final:e.final});
+  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
+  if(e.type==='error')emit('warning',`Voice service error: ${String(e.message||'unknown')}`);
+ }catch{}});
+ ws.on('error',()=>{if(epoch===voiceEpoch)emit('warning','Voice connection failed.');});
+ ws.on('close',()=>{if(voice===ws)voice=null;if(epoch===voiceEpoch){clearVoiceTurn();emit('voice','stopped');}});return {starting:true};
+}
+
 async function dispatch(op:string,a:any){if(teaching&&['chat','runSkill','nativeClick','command','openBrowser'].includes(op))throw new Error('Finish or stop the teaching session before starting an agent action.');if(['chat','beginTeaching','finishTeaching','runSkill','voiceStart','stop'].includes(op))backgroundAbort?.abort();switch(op){
  case 'state':return {skills:skills(),history:history(),teaching:!!teaching,configured:!!process.env.MODEL_API_KEY,browser:!!browser};
  case 'openBrowser':return openBrowser(a.url||'https://classroom.google.com/');
@@ -192,13 +256,21 @@ async function dispatch(op:string,a:any){if(teaching&&['chat','runSkill','native
  case 'answerQuestion':{if(!pendingQuestion||a.id!==pendingQuestion.id)throw new Error('That question is no longer active.');record('observation',{questionId:pendingQuestion.id,taskId:pendingQuestion.taskId,answer:String(a.answer||'').slice(0,300),goal:pendingQuestion.goal,source:'user'});pendingQuestion=null;emit('question',null);return null;}
  case 'setContext':selectedTask={id:String(a.id||''),source:String(a.source||''),inputs:a.inputs&&typeof a.inputs==='object'?a.inputs:{}};return null;
  case 'chat':return chat(String(a.text||''));
+ case 'setModelKey':process.env.MODEL_API_KEY=String(a.key||'');return {configured:!!process.env.MODEL_API_KEY};
+ case 'audioHostReady':audioHostReady=!!a.ready;return null;
+ case 'voiceConfigure':voicePauseMs=Math.max(300,Math.min(3000,Number(a.pauseMs)||900));endPhrases=Array.isArray(a.endPhrases)?a.endPhrases.filter((p:any)=>typeof p==='string'&&p.trim()).slice(0,12):endPhrases;selectedVoice=String(a.voiceId||'');return null;
+ case 'voiceList':return nativeCall('voices');
+ case 'wakeStart':return startWake(String(a.sensitivity||'normal'));
+ case 'wakeAudio':if(wakeProcess?.stdin.writable)wakeProcess.stdin.write(Buffer.from(a.base64,'base64'));return null;
+ case 'wakeStop':stopWake();return null;
+ case 'playbackDone':{const p=playbackPending.get(String(a.id));if(p){clearTimeout(p.timer);playbackPending.delete(String(a.id));a.error?p.reject(new Error(String(a.error))):p.resolve();}return null;}
  case 'voiceStart':return startVoice();
  case 'voiceAudio':if(voice?.readyState===WebSocket.OPEN){const audio=Buffer.from(a.base64,'base64');voice.send(speaking?Buffer.alloc(audio.length):audio);}return null;
- case 'voiceStop':voiceRequested=false;if(voice?.readyState===WebSocket.OPEN)voice.send(JSON.stringify({type:'endStream'}));return null;
+ case 'voiceStop':{voiceRequested=false;voiceEpoch++;clearVoiceTurn();const ws=voice;if(!ws)return null;await new Promise<void>(resolve=>{let done=false;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(voice===ws)voice=null;resolve();};const timer=setTimeout(()=>{ws.terminate();finish();},1500);ws.once('close',finish);if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'endStream'}));else{ws.terminate();finish();}});return null;}
  case 'speak':await say(String(a.text));return null;
- case 'shutdown':if(teaching)teaching.watcher?.close();for(const watcher of indexedFolders.values())watcher.close();if(voice)voice.terminate();if(browser)await browser.close();native?.kill();shell?.kill();setTimeout(()=>process.exit(0),100).unref();return null;
- case 'stop':voiceRequested=false;backgroundAbort?.abort();passiveEvents=[];pendingQuestion=null;emit('question',null);generation++;activeAbort?.abort();shell?.kill();if(teaching){teaching.watcher?.close();teaching=null;emit('teaching',false);}if(voice){voice.terminate();voice=null;}emit('status',{text:'Stopped'});return {stopped:true};
+ case 'shutdown':voiceRequested=false;voiceEpoch++;stopWake();clearVoiceTurn();if(teaching)teaching.watcher?.close();for(const watcher of indexedFolders.values())watcher.close();if(voice)voice.terminate();if(browser)await browser.close();native?.kill();shell?.kill();setTimeout(()=>process.exit(0),100).unref();return null;
+ case 'stop':voiceRequested=false;voiceEpoch++;clearVoiceTurn();stopWake();emit('voiceCancelPlayback',true);for(const p of playbackPending.values()){clearTimeout(p.timer);p.reject(new Error('Playback cancelled'));}playbackPending.clear();backgroundAbort?.abort();passiveEvents=[];pendingQuestion=null;emit('question',null);generation++;activeAbort?.abort();shell?.kill();if(teaching){teaching.watcher?.close();teaching=null;emit('teaching',false);}if(voice){voice.terminate();voice=null;}emit('status',{text:'Stopped'});return {stopped:true};
  default:throw new Error('Unknown operation');}}
-async function main(){const SQL=await initSqlJs({locateFile:()=>require.resolve('sql.js/dist/sql-wasm.wasm')});const f=path.join(dataDir,'memory.sqlite');db=fs.existsSync(f)?new SQL.Database(fs.readFileSync(f)):new SQL.Database();db.run('CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, kind TEXT NOT NULL, created TEXT NOT NULL, content TEXT NOT NULL)');db.run('CREATE INDEX IF NOT EXISTS records_kind ON records(kind,created)');db.run('CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY)');db.run('CREATE TABLE IF NOT EXISTS file_index(path TEXT PRIMARY KEY,root TEXT,name TEXT,size INTEGER,mtime REAL,observed TEXT)');db.run('CREATE INDEX IF NOT EXISTS file_name ON file_index(name)');db.run("DELETE FROM records WHERE kind IN ('hypothesis','observation') AND created < datetime('now','-7 days')");persist();spawnNative();spawnShell();setInterval(()=>{backgroundLearning().catch(()=>{});},10000).unref();for(const r of rows('SELECT path FROM folders'))try{if(fs.existsSync(r.path))addFolder(r.path);}catch{}process.on('disconnect',()=>{native?.kill();shell?.kill();browser?.close().finally(()=>process.exit(0));if(!browser)process.exit(0);});process.on('message',async(msg:Msg)=>{try{const result=await dispatch(msg.op,msg.args||{});process.send?.({id:msg.id,result});}catch(e:any){process.send?.({id:msg.id,error:e.message||String(e)});}});emit('ready',true);}
+async function main(){const SQL=await initSqlJs({locateFile:()=>require.resolve('sql.js/dist/sql-wasm.wasm')});const f=path.join(dataDir,'memory.sqlite');db=fs.existsSync(f)?new SQL.Database(fs.readFileSync(f)):new SQL.Database();db.run('CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, kind TEXT NOT NULL, created TEXT NOT NULL, content TEXT NOT NULL)');db.run('CREATE INDEX IF NOT EXISTS records_kind ON records(kind,created)');db.run('CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY)');db.run('CREATE TABLE IF NOT EXISTS file_index(path TEXT PRIMARY KEY,root TEXT,name TEXT,size INTEGER,mtime REAL,observed TEXT)');db.run('CREATE INDEX IF NOT EXISTS file_name ON file_index(name)');db.run("DELETE FROM records WHERE kind IN ('hypothesis','observation') AND created < datetime('now','-7 days')");persist();spawnNative();setInterval(()=>{backgroundLearning().catch(()=>{});},10000).unref();for(const r of rows('SELECT path FROM folders'))try{if(fs.existsSync(r.path))addFolder(r.path);}catch{}process.on('disconnect',()=>{stopWake();native?.kill();shell?.kill();browser?.close().finally(()=>process.exit(0));if(!browser)process.exit(0);});process.on('message',async(msg:Msg)=>{try{const result=await dispatch(msg.op,msg.args||{});process.send?.({id:msg.id,result});}catch(e:any){process.send?.({id:msg.id,error:e.message||String(e)});}});emit('ready',true);}
 main().catch(e=>{emit('fatal',e.message);process.exit(1);});
 

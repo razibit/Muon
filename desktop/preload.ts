@@ -1,2 +1,9 @@
 import {contextBridge,ipcRenderer} from 'electron';
 contextBridge.exposeInMainWorld('agent',{call:(op:string,args?:any)=>ipcRenderer.invoke('agent:call',op,args),choose:(kind:string)=>ipcRenderer.invoke('agent:choose',kind),onEvent:(fn:(event:any)=>void)=>{const handler=(_e:any,e:any)=>fn(e);ipcRenderer.on('agent:event',handler);return ()=>ipcRenderer.removeListener('agent:event',handler);}});
+contextBridge.exposeInMainWorld('muon',{
+ state:()=>ipcRenderer.invoke('muon:state'),saveSettings:(patch:any)=>ipcRenderer.invoke('muon:settings',patch),saveKey:(key:string)=>ipcRenderer.invoke('muon:key',key),voices:()=>ipcRenderer.invoke('muon:voices'),talk:()=>ipcRenderer.invoke('muon:talk'),pause:()=>ipcRenderer.invoke('muon:pause'),stop:()=>ipcRenderer.invoke('muon:stop'),open:(view?:string)=>ipcRenderer.invoke('muon:open',view),menu:()=>ipcRenderer.invoke('muon:menu'),resetPosition:()=>ipcRenderer.invoke('muon:reset-position'),
+ onState:(fn:(v:any)=>void)=>{const h=(_e:any,v:any)=>fn(v);ipcRenderer.on('muon:state',h);return ()=>ipcRenderer.removeListener('muon:state',h)},
+ onNavigate:(fn:(v:string)=>void)=>{const h=(_e:any,v:string)=>fn(v);ipcRenderer.on('muon:navigate',h);return ()=>ipcRenderer.removeListener('muon:navigate',h)},
+ onAudio:(fn:(v:any)=>void)=>{const h=(_e:any,v:any)=>fn(v);ipcRenderer.on('muon:audio',h);return ()=>ipcRenderer.removeListener('muon:audio',h)},
+ audioReady:()=>ipcRenderer.send('muon:audio-ready'),audioFrame:(data:string)=>ipcRenderer.send('muon:audio-frame',data),audioDevices:(data:any)=>ipcRenderer.send('muon:audio-devices',data),audioError:(error:string)=>ipcRenderer.send('muon:audio-error',error),audioNotice:(message:string)=>ipcRenderer.send('muon:audio-notice',message),audioCapture:(active:boolean)=>ipcRenderer.send('muon:audio-capture',active),playbackDone:(data:any)=>ipcRenderer.send('muon:playback-done',data)
+});

@@ -17,3 +17,9 @@
 - Automatic user-takeover detection is limited to browser-to-file execution and may pause on input in another window. Native control relies on Stop. Resume means starting again against fresh state, not restoring an arbitrary multi-step task.
 - Browser tab selection, context freshness, retry classification, voice interruption and device handling remain basic. Whole-page visible-text changes can cause conservative false stops.
 - The comparison is a tiny controlled fixture experiment. No full representative benchmark, idle CPU/memory measurement, P95 claim, or real Classroom performance claim is available.
+
+## Muon desktop redesign
+
+Muon now uses a centered, resizable main window, an independent always-on-top mascot, a tray menu, and a hidden audio controller that stays alive when the main window is hidden. The mascot's microphone button starts a command; a pause or configured ending phrase submits it. The **Hey Muon** mode uses a local Vosk recognizer and a short audio pre-roll to retain speech immediately after activation. Meta receives the command stream after activation. Windows credentials protect a key saved through Settings.
+
+`node tests/desktop-flow.cjs` checks the Electron windows, close/minimize/restore, the missing-key error, position and settings persistence, and encrypted key storage with an isolated profile. `python tests/wake-flow.py` checks synthesized Windows speech and one unrelated phrase. `node tests/voice-worker-live.cjs <24kHz-mono-16bit-PCM-file>` uses a real Meta connection and generated audio to exercise automatic submission. These tests are not a physical microphone conversation or a real Classroom demonstration. The actual tray menu's Quit action, physical dragging, multiple monitors, taskbar overlap, device switching, real wake accuracy, and the complete wake-to-immediate-command path still need interactive verification on the relevant hardware.
