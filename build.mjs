@@ -1,3 +1,5 @@
 import { build } from 'esbuild';
-await Promise.all(['desktop/main','desktop/preload','desktop/settings','worker/index','worker/core','worker/voice'].map(entry => build({entryPoints:[`${entry}.ts`],outfile:`dist/${entry}.cjs`,bundle:true,platform:'node',format:'cjs',target:'node22',external:['electron','playwright','sql.js','ws']})));
+const entries=['desktop/main','desktop/preload','desktop/settings','worker/index','worker/core','worker/voice','worker/brain/graph','worker/brain/runtime','worker/brain/store','worker/brain/tools','worker/brain/model','worker/brain/retrieval','worker/brain/browser'];
+await Promise.all(entries.map(entry => build({entryPoints:[`${entry}.ts`],outfile:`dist/${entry}.cjs`,bundle:true,platform:'node',format:'cjs',target:'node22',packages:'external'})));
+await Promise.all(['storage-worker','embedding-worker'].map(name=>build({entryPoints:[`worker/brain/${name}.ts`],outfile:`dist/worker/${name}.cjs`,bundle:true,platform:'node',format:'cjs',target:'node22',packages:'external'})));
 

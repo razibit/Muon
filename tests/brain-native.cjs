@@ -1,0 +1,36 @@
+const {spawn,spawnSync}=require('node:child_process');const path=require('node:path'),fs=require('node:fs'),os=require('node:os'),assert=require('node:assert/strict');
+const root=path.resolve(__dirname,'..');
+const bridge=spawn('python',['-u',path.join(root,'python/bridge.py')],{windowsHide:true,stdio:['pipe','pipe','pipe']});let sequence=0,buffer='';const pending=new Map();
+bridge.stdout.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,n);buffer=buffer.slice(n+1);try{const m=JSON.parse(line),p=pending.get(m.id);if(p){clearTimeout(p.timer);pending.delete(m.id);m.error?p.reject(new Error(m.error)):p.resolve(m.result);}}catch{}}});bridge.stderr.on('data',()=>{});
+const call=(op,args={})=>new Promise((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>reject(new Error('Native call timed out: '+op)),20000);pending.set(id,{resolve,reject,timer});bridge.stdin.write(JSON.stringify({id,op,args})+'\n');});
+const code=`Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class FixtureWindow { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); }'
+$f=New-Object Windows.Forms.Form;$f.Text='Muon native fixture';$f.Width=640;$f.Height=420
+$t=New-Object Windows.Forms.TextBox;$t.Name='fixtureText';$t.AccessibleName='Fixture text';$t.Left=30;$t.Top=30;$t.Width=300;$f.Controls.Add($t)
+$b=New-Object Windows.Forms.Button;$b.Text='Apply';$b.Left=350;$b.Top=30;$b.Add_Click({$f.Text='Muon fixture applied';$t.Enabled=$false});$f.Controls.Add($b)
+$canvas=New-Object Windows.Forms.Panel;$canvas.Left=30;$canvas.Top=100;$canvas.Width=550;$canvas.Height=240;$canvas.BackColor=[Drawing.Color]::White;$canvas.Add_MouseMove({param($sender,$e) if($e.Button -eq [Windows.Forms.MouseButtons]::Left){$g=$sender.CreateGraphics();$g.FillEllipse([Drawing.Brushes]::Black,$e.X,$e.Y,7,7);$g.Dispose();$f.Text='Muon fixture stroke'}});$f.Controls.Add($canvas)
+$f.Show();[FixtureWindow]::ShowWindow($f.Handle,5);$f.Activate();[Windows.Forms.Application]::Run($f)`;
+const form=spawn('powershell.exe',['-NoProfile','-STA','-EncodedCommand',Buffer.from(code,'utf16le').toString('base64')],{windowsHide:true,stdio:['ignore','ignore','pipe']});let formError='';form.stderr.on('data',chunk=>formError+=chunk.toString());
+(async()=>{try{
+ let window;for(let i=0;i<100;i++){window=(await call('windows')).find(w=>w.title==='Muon native fixture');if(window)break;if(form.exitCode!==null)throw new Error('Fixture exited: '+formError);await new Promise(r=>setTimeout(r,150));}assert.ok(window,'native fixture is visible: '+formError);
+ const observation=await call('inspect',{handle:window.handle});const edit=observation.controls.find(c=>c.type==='Edit');assert.ok(edit);const filled=await call('control',{handle:window.handle,name:edit.name,controlType:'Edit',automationId:edit.automationId,action:'fill',value:'Muon typed this'});assert.equal(filled.verified,true);
+ const arranged=await call('arrange',{windows:[{handle:window.handle,x:150,y:150,width:660,height:440}]});assert.equal(arranged.verified,true);
+ await call('focus',{handle:window.handle});await new Promise(r=>setTimeout(r,200));const capture=await call('capture',{handle:window.handle});assert.ok(capture.imageDataUrl.startsWith('data:image/png;base64,'));assert.equal(capture.width,660);
+ await call('arrange',{windows:[{handle:window.handle,x:180,y:150,width:660,height:440}]});await assert.rejects(call('input',{captureId:capture.captureId,action:'click',x:500,y:500}),/expired|geometry/i);
+ const fresh=await call('inspect',{handle:window.handle}),button=fresh.controls.find(c=>c.name==='Apply');await call('control',{handle:window.handle,name:button.name,controlType:button.type,action:'invoke'});
+ assert.equal((await call('inspect',{handle:window.handle})).title,'Muon fixture applied');
+ await call('focus',{handle:window.handle});await new Promise(r=>setTimeout(r,200));const before=await call('capture',{handle:window.handle});let points=Array.from({length:35},(_,i)=>({x:150+i*15,y:550+Math.sin(i/6)*65}));
+ if(process.argv.includes('--live')){
+  if(fs.existsSync(path.join(root,'.env')))for(const line of fs.readFileSync(path.join(root,'.env'),'utf8').split(/\r?\n/)){const m=line.match(/^MODEL_API_KEY=(.*)$/);if(m&&!process.env.MODEL_API_KEY)process.env.MODEL_API_KEY=m[1];}
+  const {Store}=require('../dist/worker/brain/store.cjs'),{MetaPlanner,metaTransport}=require('../dist/worker/brain/model.cjs');const evidenceStore=new Store(path.join(fs.mkdtempSync(path.join(os.tmpdir(),'muon-vision-live-')),'brain.sqlite'));
+  try{const planner=new MetaPlanner(metaTransport(evidenceStore),evidenceStore);points=await planner.reason('Look at this synthetic native drawing fixture. Return an array of 30 to 80 {x,y} points for a simple mango outline inside the white canvas. Coordinates are normalized 0-1000 relative to the whole screenshot. Stay inside x=160..750, y=450..800. Return the array itself. Do not click any toolbar or claim that drawing already happened.',{image:before},AbortSignal.timeout(60000));assert.ok(Array.isArray(points)&&points.length>=30&&points.length<=80);assert.ok(points.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=160&&p.x<=750&&p.y>=450&&p.y<=800));}finally{await evidenceStore.close();}
+ }
+ // The model wait may let another app take focus. Reacquire only this owned fixture,
+ // and require identical canvas pixels before using the proposed coordinates.
+ await call('focus',{handle:window.handle});await new Promise(r=>setTimeout(r,300));const ready=await call('capture',{handle:window.handle});assert.deepEqual(ready.bounds,before.bounds);
+ const sceneDir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-canvas-scene-'));for(const [name,capture] of [['before',before],['ready',ready]])fs.writeFileSync(path.join(sceneDir,name+'.png'),Buffer.from(capture.imageDataUrl.split(',')[1],'base64'));
+ const comparison=spawnSync('python',['-c','from PIL import Image,ImageChops;import sys;a=Image.open(sys.argv[1]);b=Image.open(sys.argv[2]);w,h=a.size;region=(round(.16*w),round(.45*h),round(.75*w),round(.8*h));sys.exit(0 if ImageChops.difference(a.crop(region),b.crop(region)).getbbox() is None else 1)',path.join(sceneDir,'before.png'),path.join(sceneDir,'ready.png')],{windowsHide:true});assert.equal(comparison.status,0,'canvas changed during the model wait; evidence: '+sceneDir);
+ await call('input',{captureId:ready.captureId,action:'stroke',points});
+ assert.equal((await call('inspect',{handle:window.handle})).title,'Muon fixture stroke');const after=await call('capture',{handle:window.handle});assert.notEqual(after.imageDataUrl,before.imageDataUrl);const artifact=path.join(fs.mkdtempSync(path.join(os.tmpdir(),'muon-native-evidence-')),'stroke.png');fs.writeFileSync(artifact,Buffer.from(after.imageDataUrl.split(',')[1],'base64'));
+ console.log('PASS: actual Windows UIA text/invoke, verified placement, stale-geometry rejection and screenshot-grounded stroke on a controlled native canvas.');if(process.argv.includes('--live'))console.log('PASS: live Meta vision chose the stroke coordinates from the actual fixture screenshot.');console.log('Native evidence:',artifact);
+}finally{bridge.kill();form.kill();}})().catch(e=>{console.error(e);process.exitCode=1;});

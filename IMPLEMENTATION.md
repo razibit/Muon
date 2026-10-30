@@ -1,25 +1,72 @@
-# Implementation status
+# Muon IDT implementation
 
-## Working and tested
+## What changed
 
-- Electron panel, separate Node worker, SQLite memory, Python Windows helper, and a supervised persistent PowerShell worker with separate stdout/stderr and persistent working state.
-- Visible dedicated Playwright profile. Controlled browser tests cover semantic search actions, instruction capture, fresh-page checks, and real file operations. A Meta-generated plan successfully searched the controlled page.
-- Explicit teaching records semantic browser click labels and a directory-change trace; it identifies a unique file rename, asks Meta for a parameterized candidate, validates the candidate against the demonstration, and stores it. A verified rerun and explicit revised version survive a worker restart.
-- Selected-folder indexing and search, changed-page stop, action history, cancellation of an in-flight model response, and a $10/day estimated background cap have tests.
-- The agent's Python helper inspected and invoked a control in a real Windows dialog. Windows SAPI produced speech audio, and Meta's streaming API transcribed a generated audio sample.
-- A three-pair fixture benchmark is saved in `benchmarks/fixture-results.json`. It compares one model call to derive a filename against reuse of a simulated-demonstration skill under warm browser conditions, with order alternated. It does not establish broad reliability or real-world speed.
+The active engine is an executable, hierarchical procedure graph. A procedure contains typed input/output ports, an entry, optional alternate entries, nodes and explicit edges. The built-in code provides generic adapters and a compiler/interpreter; it does not contain pre-taught Classroom or Paint workflows. Model proposals become persisted candidate graphs and are promoted only after successful execution and verification.
 
-## Still incomplete or unverified
+The old teaching UI, fixed-skill dispatcher, passive observation learner and SQL.js persistence are removed from the active code. A pre-existing `memory.sqlite` is left untouched as an inactive legacy archive. New data lives in `brain.sqlite` under Electron user data. No legacy skill is silently promoted into the new engine.
 
-- No real Google Classroom login, actual user-performed teaching session, or physical-microphone conversation has been tested. Those require the user to sign into the dedicated profile and perform the demonstration.
-- Executable learned skills are currently limited to source-backed local file renames. The browser planner supports navigation, fill, Enter, and click; it does not yet learn arbitrary multi-app procedures, operate visual-only interfaces, or automatically repair a changed procedure.
-- Passive browser observation produces tentative goals and questions; it does not yet compile those observations into executable skills. Native observation is limited to window changes, and there is no broad event-based attribution of human versus agent actions.
-- Automatic user-takeover detection is limited to browser-to-file execution and may pause on input in another window. Native control relies on Stop. Resume means starting again against fresh state, not restoring an arbitrary multi-step task.
-- Browser tab selection, context freshness, retry classification, voice interruption and device handling remain basic. Whole-page visible-text changes can cause conservative false stops.
-- The comparison is a tiny controlled fixture experiment. No full representative benchmark, idle CPU/memory measurement, P95 claim, or real Classroom performance claim is available.
+```mermaid
+flowchart LR
+  Request[Text or voice task] --> Retrieve[Exact binding or local retrieval]
+  Retrieve --> Plan[Bind a procedure or compile a gap]
+  Plan --> Run[One durable task interpreter]
+  Run --> Tool[Browser / Windows / files / scripts / API]
+  Tool --> Observe[Fresh observations and verification]
+  Observe --> Run
+  Run --> Human[Question at the current node]
+  Human --> Run
+  Run --> Repair[New immutable graph revision]
+  Repair --> Run
+  Run --> Store[(SQLite graphs / facts / task journal)]
+```
 
-## Muon desktop redesign
+## Runtime and graph contracts
 
-Muon now uses a centered, resizable main window, an independent always-on-top mascot, a tray menu, and a hidden audio controller that stays alive when the main window is hidden. The mascot's microphone button starts a command; a pause or configured ending phrase submits it. The **Hey Muon** mode uses a local Vosk recognizer and a short audio pre-roll to retain speech immediately after activation. Meta receives the command stream after activation. Windows credentials protect a key saved through Settings.
+`worker/brain/graph.ts` defines observe, action, branch, call, reason, learn, ask, verify and return nodes. References are explicit `{$ref: "locals.name.field"}` objects, not interpolated prose. Inputs and outputs are type checked. Graph validation checks identities, edges, call targets/entries, required ports, bounded visits and reachability of a return. Limits are 80 nodes per procedure, 500 executed nodes per task, 16 nested calls and three automatic failure repairs. Calls pin a procedure version; recursive calls are rejected.
 
-`node tests/desktop-flow.cjs` checks the Electron windows, close/minimize/restore, the missing-key error, position and settings persistence, and encrypted key storage with an isolated profile. `python tests/wake-flow.py` checks synthesized Windows speech and one unrelated phrase. `node tests/voice-worker-live.cjs <24kHz-mono-16bit-PCM-file>` uses a real Meta connection and generated audio to exercise automatic submission. These tests are not a physical microphone conversation or a real Classroom demonstration. The actual tray menu's Quit action, physical dragging, multiple monitors, taskbar overlap, device switching, real wake accuracy, and the complete wake-to-immediate-command path still need interactive verification on the relevant hardware.
+`runtime.ts` owns the single task and journals node progress. Exact request reuse is scoped to the supplied task context, including browser/folder choices. A changed request or context goes through retrieval and binding. A `learn` node fills an unknown portion of the path. A failed binding/control can be replaced with a validated subprocedure while preserving its output contract and continuation. Repairing a child also versions every pinned caller, so the next execution does not silently return to the broken child. Existing revisions remain available.
+
+Graph publication and its audit record share a SQLite transaction. A task checkpoint refers to explicit versions. A failure during a multi-level rewrite can leave unused candidate revisions; it cannot overwrite the old procedure. Static validation is not a proof of task correctness: dynamic bindings, adapter checks and outcome verification still apply.
+
+Only one external action is dispatched at a time. The action journal is written before dispatch. A lost reply or interruption after dispatch leaves an uncertain action; it is not automatically replayed. Resume observes current state and plans reconciliation. Restart leaves unfinished tasks paused, with the one-task lock retained. Cancellation aborts model calls, process trees, browser sessions and the native helper, and releases a held mouse button. It cannot undo an external effect that already occurred.
+
+Observation provenance is tracked per frame. Verification of an unverified effect must depend on an independent read taken after that effect. A reason node can carry that provenance when interpreting a screenshot or document. Pause, restart and clarification invalidate volatile reads; only dependencies needed by the continuation are read again. File watchers invalidate task observations while the task is active. This is bounded invalidation and just-in-time refresh, not a general predictive background scheduler. A successful predicate can still be semantically inadequate if the model chose the wrong goal; evaluation remains necessary.
+
+## Memory, retrieval and storage
+
+The native Node SQLite worker uses WAL and separates immutable graph definitions, task-local frames, transient observations, append-only evidence/events, entities and typed JSON facts. Facts include source, task, timestamp and supersession. Inferred facts stay marked. User provenance requires a matching task answer or an explicit correction through Memory. Corrections must reference the current fact for the same entity and predicate. Screenshot pixels are omitted from durable task JSON; screenshot identifiers are session-local.
+
+Retrieval combines FTS5 labels and normalized MiniLM vectors. The CPU encoder is `Xenova/all-MiniLM-L6-v2`, revision `751bff37182d3f1213fa05d7196b954e230abad9`, q8, 384 dimensions, through pinned Transformers.js. The model runs in its own worker. Vector scans are currently linear, with a warm in-memory cache. Only the selected candidate graphs are loaded for planning. There is no million-entry scalability claim or local conversational model. New indexing is awaited as part of the active task; no idle learning job runs.
+
+`benchmarks/idt-retrieval-results.json` separates actual semantic retrieval over three embedded procedures from indexed lookup over 10,000 additional synthetic entries. It does not represent a 10,000-vector semantic benchmark. `benchmarks/idt-workflow-results.json` includes real local browser/filesystem execution with a deterministic planner; its latency excludes live model planning.
+
+## Adapters
+
+| Adapter | Implemented behavior | Boundary |
+| --- | --- | --- |
+| Browser | Official Playwright MCP; existing-profile extension; tabs, current visible text/ARIA tree, semantic controls | Existing-profile connection and real authenticated sites need manual acceptance. No private endpoint replay. |
+| Windows | Installed app discovery including packaged identities, launch, UIA inspection/control, focus, verified window placement | Accessibility varies by app; an unsupported control needs another adapter or a question. |
+| Visual | Foreground-window pixels with handle, physical bounds, DPI, timestamp and capture identity; normalized click/type/stroke | Focus, geometry and pixel identity are checked before input. Animation/caret changes can conservatively reject a capture. No persistent general canvas map or monitor-wide capture yet. |
+| Files | Current metadata/text, bounded listing with task watchers, no-overwrite rename with identity/hash checks | 5,000-file listing cap; same-volume hard-link support required. Renaming an extension is not conversion. |
+| Scripts/shell | PowerShell; content-addressed JS artifacts, typed ports, syntax checks, fixture execution, result validation | Scripts have ordinary user privileges. Fixture directories are not confinement. Runtime npm installs require an exact approval answer and use `--ignore-scripts`. |
+| APIs | Configured documented origins/methods; separate GET observations and writes; bounded responses | Credentials are environment references. The operator supplies the documented service configuration. |
+
+Foreground visual actions pause on detected physical takeover. UIA/DOM/file actions can operate without occupying the cursor where the target app supports it. Observation starts with an explicit task and stops when it completes, waits, pauses or is cancelled. The wake detector remains local and is not a learning observer.
+
+## Application and proof boundaries
+
+The existing Electron app/mascot/audio windows, tray, encrypted key storage and voice controls remain. Text and completed voice transcripts now enter the same task runtime. Tasks provides scoped graphs, current-node highlighting, node details, activity, pause/resume/cancel and history. Memory exposes fact provenance and type-preserving correction.
+
+Acceptance coverage is recorded in the executable tests:
+
+- Unit tests cover graph contracts, version/evidence transactions, clarification, composition, reuse, repair contracts, child propagation through the browser workflow, fresh verification, uncertain writes, restart locking, cancellation, dependency approval, scripts, file identity, voice/settings and worker isolation.
+- `brain-workflow.cjs` crosses a real MCP browser and local filesystem for cold learning, changed input, changed control and reuse of the repair. Its planner is a fixture and is labelled as such.
+- `brain-browser.cjs` uses real Chrome/MCP on a local page, including replaced DOM nodes and missing controls.
+- `brain-native.cjs` opens a controlled Windows form, checks UIA, placement, stale screenshots and native drawing. Its optional `--live` sends only that synthetic window image to Meta for stroke coordinates.
+- `brain-live.cjs` uses the configured Meta model to generate and execute a graph against a temporary PDF.
+- `desktop-flow.cjs` checks isolated Electron windows, settings, hide/restore, cancellation/voice controls and encrypted test-key persistence. `wake-flow.py` uses synthesized audio, not a physical microphone.
+
+Real Classroom access, the chosen human browser profile, a physical microphone conversation and Paint/Canva/Filmora end-to-end work remain unverified. Paint was not discoverable in this environment. Broader skill transfer, comprehensive static dataflow typing, automatic route-cost optimization, approximate nearest-neighbor retrieval, offline conversational planning and a generalized persistent canvas representation are future work. This is an extensible learning runtime with bounded recovery, not proof of universal or instant desktop competence.
+
+The dependency audit still reports existing Electron/extract-zip and Zod advisories requiring major dependency changes. The newly added transformer dependency was updated to remove its flagged image-library dependency. Do not apply `npm audit fix --force` without repeating Electron, graph-schema and desktop validation.

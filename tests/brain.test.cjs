@@ -1,0 +1,154 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const {randomUUID}=require('node:crypto');
+const {Store}=require('../dist/worker/brain/store.cjs');
+const {Runtime}=require('../dist/worker/brain/runtime.cjs');
+const {Tools}=require('../dist/worker/brain/tools.cjs');
+const {validateGraph,validateBindings,bind,testPredicate}=require('../dist/worker/brain/graph.cjs');
+const port=(name,type='string')=>({name,type,description:name});
+const ret=(values={},summary='Verified result')=>({id:'done',kind:'return',label:'Done',values,summary});
+const procedure=(nodes,extra={})=>validateGraph({id:randomUUID(),version:1,title:'Fixture procedure',description:'A controlled fixture',inputs:[],outputs:[],entry:nodes[0].id,nodes,origin:'fixture',...extra});
+async function storage(t){const folder=fs.mkdtempSync(path.join(os.tmpdir(),'muon-brain-'));const store=new Store(path.join(folder,'brain.sqlite'));await store.ready;t.after(()=>store.close());return {store,folder};}
+async function runtime(t,planner,custom={}){
+ const {store,folder}=await storage(t),events=[],calls=[];
+ const host={catalog:()=>[],run:async(name,args,context,readOnly)=>{calls.push({name,args,readOnly});return custom[name]?custom[name](args,context):{value:'observed',verified:true};},startTask:async()=>{},endTask:async()=>{},cancel:async()=>{},close:async()=>{}};
+ const retrieval={search:async()=>store.call('procedures'),index:async()=>{},close:async()=>{}};
+ const brain=new Runtime(store,retrieval,planner,host,(event,data)=>events.push({event,data:JSON.parse(JSON.stringify(data))}));await brain.initialize();return {brain,store,events,calls,folder};
+}
+test('graphs reject dangling edges, unbounded exits, duplicate identities, wrong bindings and prototype traversal',()=>{
+ assert.throws(()=>procedure([{id:'a',kind:'observe',label:'read',tool:'read',args:{},output:'x',next:'missing'}]),/Dangling/);
+ assert.throws(()=>procedure([{id:'a',kind:'observe',label:'loop',tool:'read',args:{},output:'x',next:'a',maxVisits:3}]),/No reachable/);
+ assert.throws(()=>procedure([ret(),ret()]),/Duplicate/);
+ assert.throws(()=>validateBindings([port('value','number')],{value:'3'}),/invalid/);
+ assert.throws(()=>bind({$ref:'locals.__proto__'},{locals:{}}),/Unbound/);
+ assert.equal(testPredicate({ref:'locals.missing',op:'exists'},{locals:{}}),false);
+ assert.deepEqual(bind({nested:[{$ref:'inputs.x'}]},{inputs:{x:9}}),{nested:[9]});
+});
+test('SQLite commits graph revisions and evidence atomically and preserves prior versions',async t=>{
+ const {store}=await storage(t),p=procedure([ret()]);await store.call('saveProcedure',{procedure:p,taskId:'test',evidence:['verified fixture']});
+ await assert.rejects(store.call('saveProcedure',{procedure:p,taskId:'test'}),/UNIQUE/);
+ assert.equal((await store.call('events',{taskId:'test'})).length,1);
+ await store.call('saveProcedure',{procedure:{...p,version:2},taskId:'test'});assert.equal((await store.call('procedure',{id:p.id,version:1})).version,1);
+ assert.ok((await store.call('search',{query:'Fixture'})).length);
+ assert.equal(Object.values(await store.call('integrity'))[0],'ok');
+});
+test('typed entity corrections retain provenance and supersede only the correct entity',async t=>{
+ const {store}=await storage(t),entity={id:'john',type:'person',name:'John',aliases:['colleague']};
+ await store.call('remember',{id:'fact1',entity,predicate:'facebookName',value:'John',source:'inferred'});
+ await store.call('remember',{id:'fact2',entity,predicate:'facebookName',value:'John Weber',source:'user',supersedes:'fact1'});
+ const memory=await store.call('memory');assert.equal(memory.facts.length,1);assert.equal(memory.facts[0].source,'user');assert.equal(memory.facts[0].value,'John Weber');
+ await assert.rejects(store.call('remember',{id:'bad',entity:{...entity,id:'another'},predicate:'name',value:'x',source:'user',supersedes:'fact2'}),/Correction/);
+ assert.equal((await store.call('memory')).entities.length,1,'failed correction rolls back entity too');
+});
+test('clarification suspends the exact node, rejects stale replies and composes a pinned subprocedure',async t=>{
+ const child=procedure([ret({name:{$ref:'inputs.name'}})],{inputs:[port('name')],outputs:[port('name')]});
+ const main=procedure([{id:'ask',kind:'ask',label:'Who?',question:'Which colleague?',output:'name',outputType:'string',next:'call'},{id:'call',kind:'call',label:'Resolve',procedureId:child.id,version:1,args:{name:{$ref:'locals.name'}},output:'person',next:'done'},ret({name:{$ref:'locals.person.name'}})],{outputs:[port('name')]});
+ const {brain,store}=await runtime(t,{plan:async()=>({procedure:main,inputs:{}})});await store.call('saveProcedure',{procedure:child});await brain.submit('Find my colleague');await brain.wait();assert.equal(brain.current.status,'waiting');const q=brain.current.question;
+ await assert.rejects(brain.submit('other task'),/current task/);await assert.rejects(brain.answer(q.taskId,'stale','John'),/no longer/);
+ await brain.answer(q.taskId,q.id,'John');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(brain.current.result.values.name,'John');assert.equal((await store.call('procedure',{id:main.id,version:1})).status,'verified');
+});
+test('successful learned request reuses graph with no new planner call and refreshes observations',async t=>{
+ let plans=0,reads=0;const p=procedure([{id:'read',kind:'observe',label:'Read current state',tool:'read',args:{},output:'state',next:'done'},ret({value:{$ref:'locals.state.value'}})],{outputs:[port('value','number')]});
+ const {brain}=await runtime(t,{plan:async()=>{plans++;return {procedure:p,inputs:{}};}},{read:()=>({value:++reads})});
+ await brain.submit('read state');await brain.wait();assert.equal(brain.current.result.values.value,1);
+ await brain.submit('read state');await brain.wait();assert.equal(brain.current.result.values.value,2);assert.equal(plans,1);
+});
+test('newly discovered subpath rewires a new revision; next run reuses the discovered path',async t=>{
+ const gap=procedure([{id:'gap',kind:'learn',label:'Discover',instruction:'Find an operation',output:'discovered',next:'done'},ret()]);const child=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{},output:'state',next:'done'},ret()]);let plans=0;
+ const {brain,store}=await runtime(t,{plan:async()=>({procedure:++plans===1?gap:child,inputs:{}})});
+ await brain.submit('discover');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(plans,2);assert.equal((await store.call('procedure',{id:gap.id,version:2})).nodes[0].kind,'call');
+ await brain.submit('discover');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(plans,2);assert.equal((await store.call('procedure',{id:gap.id,version:1})).nodes[0].kind,'learn');
+});
+test('an uncertain action is blocked without replay; cancellation stops later nodes',async t=>{
+ const p=procedure([{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);let writes=0;
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>{writes++;throw new Error('Connection lost after dispatch');}});
+ await brain.submit('write');await brain.wait();assert.equal(brain.current.status,'blocked');assert.equal(writes,1);assert.equal(brain.current.pendingAction.tool,'write');await brain.cancel();assert.equal(brain.current.status,'cancelled');assert.equal(writes,1);
+});
+test('runtime blocks completion after an unverified external effect',async t=>{
+ const p=procedure([{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>({verified:false})});await brain.submit('write');await brain.wait();assert.equal(brain.current.status,'blocked');
+});
+test('restart recovers interrupted task as paused and never dispatches work automatically',async t=>{
+ const {brain,store,calls}=await runtime(t,{plan:async()=>{throw new Error('Should not plan on startup');}});
+ await store.call('saveTask',{task:{id:'interrupted',status:'running',updatedAt:new Date().toISOString(),frames:[],pendingAction:{tool:'write'},question:null}});await brain.initialize();assert.equal((await brain.get('interrupted')).status,'paused');assert.equal(calls.length,0);
+ await assert.rejects(brain.submit('second task'),/current task/);
+});
+
+test('an old observation cannot verify a later effect',async t=>{
+ const p=procedure([{id:'read',kind:'observe',label:'Before',tool:'read',args:{},output:'state',next:'write'},{id:'write',kind:'action',label:'Change',tool:'write',args:{},output:'effect',next:'check'},{id:'check',kind:'verify',label:'Check',condition:{ref:'locals.state.ok',op:'truthy'},message:'Not proven',next:'done'},ret()]);
+ let plans=0;const {brain}=await runtime(t,{plan:async()=>{if(plans++)throw new Error('No repair fixture');return {procedure:p,inputs:{}};}},{read:()=>({ok:true}),write:()=>({verified:false})});
+ await brain.submit('change');await brain.wait();assert.equal(brain.current.status,'blocked');assert.ok(brain.current.context.unverified.length);
+});
+
+test('a fresh observation verifies a dispatched effect',async t=>{
+ const p=procedure([{id:'write',kind:'action',label:'Change',tool:'write',args:{},output:'effect',next:'read'},{id:'read',kind:'observe',label:'After',tool:'read',args:{},output:'state',next:'check'},{id:'check',kind:'verify',label:'Check',condition:{ref:'locals.state.ok',op:'truthy'},message:'Not proven',next:'done'},ret()]);
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{read:()=>({ok:true}),write:()=>({verified:false})});await brain.submit('change');await brain.wait();assert.equal(brain.current.status,'completed');
+});
+
+test('answering a paused question refreshes dependent observations without replaying writes',async t=>{
+ const p=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{},output:'state',next:'ask'},{id:'ask',kind:'ask',label:'Clarify',question:'Which value?',output:'answer',outputType:'string',next:'write'},{id:'write',kind:'action',label:'Use current value',tool:'write',args:{value:{$ref:'locals.state.value'}},output:'effect',next:'done'},ret()]);
+ let value=1,writes=[];const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{read:()=>({value}),write:a=>{writes.push(a.value);return {verified:true};}});await brain.submit('read then clarify');await brain.wait();const question=brain.current.question;value=2;await brain.pause(question.taskId);await brain.resume(question.taskId);await brain.answer(question.taskId,question.id,'Proceed');await brain.wait();assert.equal(brain.current.status,'completed');assert.deepEqual(writes,[2]);
+});
+
+test('repair preserves an output shape and reuses the replacement revision',async t=>{
+ const p=procedure([{id:'read',kind:'observe',label:'Read old control',tool:'old',args:{},output:'state',next:'done'},ret({value:{$ref:'locals.state.value'}})],{outputs:[port('value','number')]});
+ const repair=procedure([{id:'new',kind:'observe',label:'Read new control',tool:'new',args:{},output:'actual',next:'done'},ret({replacement:{$ref:'locals.actual'}})],{outputs:[port('replacement','object')]});let plans=0;
+ const {brain}=await runtime(t,{plan:async()=>({procedure:++plans===1?p:repair,inputs:{}})},{old:()=>{throw new Error('Control changed');},new:()=>({value:7})});
+ await brain.submit('read control');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(brain.current.result.values.value,7);await brain.submit('read control');await brain.wait();assert.equal(brain.current.result.values.value,7);assert.equal(plans,2);
+});
+
+test('cancellation aborts a pending model call and never runs its proposed action',async t=>{
+ let started;const ready=new Promise(r=>started=r);const {brain,calls}=await runtime(t,{plan:async(task,candidates,tools,signal)=>{started();return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));}});
+ await brain.submit('wait for planning');await ready;await brain.cancel();assert.equal(brain.current.status,'cancelled');assert.equal(calls.length,0);
+});
+
+test('runtime dependency installation requires a matching task answer',async t=>{
+ const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());const c={taskId:'install-test',signal:new AbortController().signal,source:'agent',userAnswers:{approval:'yes'},facts:{}};
+ await assert.rejects(tools.run('dependency.install',{package:'some-package',version:'1.0.0',approvalKey:'approval'},c,false),/Ask the user/);
+ await assert.rejects(tools.run('dependency.install',{package:'some-package',version:'latest',approvalKey:'approval'},c,false),/exact package/);
+});
+
+test('exact request reuse is scoped to the supplied folder or other task context',async t=>{
+ let plans=0;const {brain}=await runtime(t,{plan:async task=>{plans++;return {procedure:procedure([ret({folder:{$ref:'inputs.folder'}})],{inputs:[port('folder')],outputs:[port('folder')]}),inputs:{folder:task.context.folder}};}});
+ await brain.submit('Inspect my folder',{folder:'first'});await brain.wait();await brain.submit('Inspect my folder',{folder:'second'});await brain.wait();assert.equal(plans,2);assert.equal(brain.current.result.values.folder,'second');
+});
+
+test('cancellation during task creation prevents delayed work from starting',async t=>{
+ const {brain,store,calls}=await runtime(t,{plan:async()=>({procedure:procedure([ret()]),inputs:{}})});const original=store.call.bind(store);let release;const gate=new Promise(r=>release=r);let intercepted=false;store.call=async(op,args)=>{if(op==='tasks'&&!intercepted){intercepted=true;await gate;}return original(op,args);};
+ const creating=brain.submit('cancel before created');const cancelled=brain.cancel();release();await assert.rejects(creating,/cancelled/);await cancelled;assert.equal(calls.length,0);await brain.submit('new task');await brain.wait();assert.equal(brain.current.status,'completed');
+});
+
+test('cancellation while answering prevents the continuation from dispatching',async t=>{
+ const p=procedure([{id:'ask',kind:'ask',label:'Wait',question:'Continue?',output:'answer',outputType:'string',next:'write'},{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);
+ const {brain,store,calls}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})});await brain.submit('ask then write');await brain.wait();const q=brain.current.question,original=store.call.bind(store);let release;const gate=new Promise(r=>release=r);store.call=async(op,args)=>{if(op==='saveTask'&&args.event?.kind==='question.answered')await gate;return original(op,args);};
+ const answering=brain.answer(q.taskId,q.id,'yes'),cancelled=brain.cancel();release();await assert.rejects(answering,/cancelled/);await cancelled;assert.equal(calls.length,0);assert.equal(brain.current.status,'cancelled');
+});
+
+test('storage close is idempotent and later requests reject without hanging',async t=>{
+ const {store}=await storage(t);await Promise.all([store.close(),store.close()]);await assert.rejects(store.call('tasks'),/closed/);
+});
+
+test('documented API observations use only configured origins and methods',async t=>{
+ const http=require('node:http');let requests=0;const server=http.createServer((_,res)=>{requests++;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true}));});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));
+ const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());const c={taskId:'api-test',signal:new AbortController().signal,source:'agent',userAnswers:{},facts:{}};
+ const baseUrl=`http://127.0.0.1:${server.address().port}/`;await store.call('setConfig',{key:'services',value:[{id:'fixture',baseUrl,documentationUrl:baseUrl+'docs',methods:['GET']}]});
+ const read=await tools.run('api.read',{service:'fixture',path:'status'},c,true);assert.equal(read.json.ok,true);assert.equal(read.verified,true);
+ await assert.rejects(tools.run('api.request',{service:'fixture',path:'status',method:'DELETE'},c,false),/Method/);await assert.rejects(tools.run('api.read',{service:'fixture',path:'https://example.invalid/'},c,true),/origin/);assert.equal(requests,1);
+});
+test('file tool rejects stale identity and extension conversion, then verifies a real rename',async t=>{
+ const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());
+ const file=path.join(folder,'report.pdf');fs.writeFileSync(file,'%PDF-1.4\nfixture');const s=fs.statSync(file),context={taskId:'rename-test',signal:new AbortController().signal,source:'agent',userAnswers:{},facts:{}};
+ await assert.rejects(tools.run('files.rename',{path:file,name:'report.docx',expectedSize:s.size,expectedMtime:s.mtimeMs},context,false),/conversion/);
+ await assert.rejects(tools.run('files.rename',{path:file,name:'final.pdf',expectedSize:1,expectedMtime:s.mtimeMs},context,false),/changed/);
+ await assert.rejects(tools.run('files.rename',{},context,true),/observation/);
+ const result=await tools.run('files.rename',{path:file,name:'final.pdf',expectedSize:s.size,expectedMtime:s.mtimeMs},context,false);assert.equal(result.verified,true);assert.equal(fs.existsSync(file),false);assert.equal(fs.readFileSync(result.path,'utf8'),'%PDF-1.4\nfixture');
+});
+test('generated scripts require fixtures, validate output and retain a versioned artifact',async t=>{
+ const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());const c={taskId:'script-test',signal:new AbortController().signal,source:'agent',userAnswers:{},facts:{}};
+ const script=await tools.run('script.prepare',{code:'export async function run(input){return {sum:input.a+input.b};}',inputs:{a:'number',b:'number'},outputs:{sum:'number'},effects:[],dependencies:[]},c,false);
+ await assert.rejects(tools.run('script.run',{id:script.id,input:{a:1,b:2}},c,false),/Test this script/);
+ await tools.run('script.test',{id:script.id,input:{a:2,b:3},expected:{sum:5}},c,false);const result=await tools.run('script.run',{id:script.id,input:{a:4,b:7}},c,false);assert.equal(result.value.sum,11);assert.equal(result.verified,false);
+});

@@ -3,33 +3,184 @@ import pythoncom
 import win32gui, win32process
 
 def send(o):
- print(json.dumps(o, ensure_ascii=False), flush=True)
+ with _send_lock: print(json.dumps(o, ensure_ascii=False), flush=True)
 
-def monitor():
- last=None
- while True:
+watching = False
+captures = {}
+_send_lock = threading.Lock()
+try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception: pass
+
+def rect(h):
+ return list(win32gui.GetWindowRect(h))
+
+def window_info(h):
+ _,pid=win32process.GetWindowThreadProcessId(h)
+ return {'handle':h,'pid':pid,'title':win32gui.GetWindowText(h),'bounds':rect(h)}
+
+def physical_input_hook():
+ # Only physical activity is reported, never key values. Injected agent input is excluded.
+ from ctypes import wintypes
+ callback_type=ctypes.WINFUNCTYPE(ctypes.c_ssize_t,ctypes.c_int,wintypes.WPARAM,wintypes.LPARAM)
+ user32=ctypes.windll.user32
+ user32.SetWindowsHookExW.restype=ctypes.c_void_p
+ user32.SetWindowsHookExW.argtypes=[ctypes.c_int,callback_type,ctypes.c_void_p,ctypes.c_uint32]
+ user32.CallNextHookEx.restype=ctypes.c_ssize_t
+ user32.CallNextHookEx.argtypes=[ctypes.c_void_p,ctypes.c_int,wintypes.WPARAM,wintypes.LPARAM]
+ last=[0.0]
+ def notify():
+  if watching and time.time()-last[0]>.3:
+   title=win32gui.GetWindowText(win32gui.GetForegroundWindow())
+   if 'Muon' not in title:
+    last[0]=time.time();send({'event':'user_input','data':{'at':time.time(),'source':'physical'}})
+ def mouse(code,wparam,lparam):
+  if code>=0 and watching:
+   flags=ctypes.c_uint32.from_address(lparam+12).value
+   if not flags & 1: notify()
+  return user32.CallNextHookEx(None,code,wparam,lparam)
+ def keyboard(code,wparam,lparam):
+  if code>=0 and watching:
+   flags=ctypes.c_uint32.from_address(lparam+8).value
+   if not flags & 16: notify()
+  return user32.CallNextHookEx(None,code,wparam,lparam)
+ m=callback_type(mouse);k=callback_type(keyboard)
+ hooks=[user32.SetWindowsHookExW(14,m,None,0),user32.SetWindowsHookExW(13,k,None,0)]
+ msg=wintypes.MSG()
+ while user32.GetMessageW(ctypes.byref(msg),None,0,0)>0:
+  user32.TranslateMessage(ctypes.byref(msg));user32.DispatchMessageW(ctypes.byref(msg))
+threading.Thread(target=physical_input_hook,daemon=True).start()
+
+def desktop_handle(op,a):
+ global watching
+ from pywinauto import Desktop
+ if op=='watch': watching=bool(a.get('enabled'));return {'watching':watching}
+ if op=='windows':
+  windows=[]
+  win32gui.EnumWindows(lambda h,_:windows.append(window_info(h)) if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h) else None,None)
+  return windows
+ if op=='apps':
+  import winreg
+  query=str(a.get('query','')).lower(); found=[]
+  for hive in [winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE]:
+   try:
+    with winreg.OpenKey(hive,r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths') as parent:
+     for i in range(winreg.QueryInfoKey(parent)[0]):
+      name=winreg.EnumKey(parent,i)
+      if query in name.lower():
+       with winreg.OpenKey(parent,name) as child:
+        found.append({'name':name,'target':winreg.QueryValue(child,None)})
+   except OSError: pass
+  for root in [os.path.join(os.environ.get('APPDATA',''),r'Microsoft\Windows\Start Menu\Programs'),os.path.join(os.environ.get('PROGRAMDATA',''),r'Microsoft\Windows\Start Menu\Programs')]:
+   for directory,_,files in os.walk(root):
+    for name in files:
+     if name.lower().endswith('.lnk') and query in name.lower():found.append({'name':name[:-4],'target':os.path.join(directory,name)})
+  # Packaged apps and execution aliases are not necessarily registered under App Paths.
+  import win32com.client
+  pythoncom.CoInitialize()
   try:
-   h=win32gui.GetForegroundWindow(); title=win32gui.GetWindowText(h)
-   if h and (h,title)!=last and title and 'Learning Agent' not in title and 'Muon' not in title:
-    _,pid=win32process.GetWindowThreadProcessId(h)
-    send({'event':'foreground','data':{'timestamp':time.time(),'window':title[:160],'pid':pid,'source':'uncertain'}}); last=(h,title)
-  except Exception: pass
-  time.sleep(1)
-threading.Thread(target=monitor,daemon=True).start()
-def input_monitor():
- # Only a yes/no activity signal is emitted; individual keys and values are never recorded.
- was_down=False
- while True:
-  try:
-   down=any(ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000 for k in range(1,256))
-   if down and not was_down: send({'event':'user_input','data':{'at':time.time()}})
-   was_down=bool(down)
-  except Exception: pass
-  time.sleep(0.12)
-threading.Thread(target=input_monitor,daemon=True).start()
+   for item in win32com.client.Dispatch('Shell.Application').NameSpace('shell:AppsFolder').Items():
+    if query in str(item.Name).lower():found.append({'name':str(item.Name),'target':'shell:AppsFolder\\'+str(item.Path)})
+  except Exception:pass
+  finally:pythoncom.CoUninitialize()
+  for directory in os.environ.get('PATH','').split(os.pathsep):
+   try:
+    for name in os.listdir(directory):
+     if name.lower().endswith('.exe') and query in name.lower():found.append({'name':name,'target':os.path.join(directory,name)})
+   except OSError:pass
+  unique={entry['target'].lower():entry for entry in found}
+  return {'apps':list(unique.values())[:100]}
+ if op=='launch':
+  import subprocess
+  target=str(a['target'])
+  if target.startswith('shell:AppsFolder\\') or target.lower().endswith('.lnk'):os.startfile(target)
+  elif os.path.isfile(target):subprocess.Popen([target]+list(a.get('arguments',[])))
+  else:raise ValueError('Resolve an installed app target before launching')
+  return {'dispatched':True,'verified':False}
+ if op=='arrange':
+  result=[]
+  for w in a['windows']:
+   h=int(w['handle']);win32gui.ShowWindow(h,9);win32gui.SetWindowPos(h,0,int(w['x']),int(w['y']),int(w['width']),int(w['height']),0x14)
+   actual=rect(h);desired=[int(w['x']),int(w['y']),int(w['x']+w['width']),int(w['y']+w['height'])]
+   result.append({'handle':h,'bounds':actual,'matched':actual==desired})
+  captures.clear();return {'windows':result,'verified':all(w['matched'] for w in result)}
+ if op=='inspect':
+  window=Desktop(backend='uia').window(handle=int(a['handle'])) if a.get('handle') else Desktop(backend='uia').window(title_re=a['title'])
+  info=window_info(window.handle);controls=[]
+  for c in window.descendants()[:400]:
+   try:
+    if getattr(c.element_info,'is_password',False):continue
+    item={'name':c.window_text()[:240],'type':c.element_info.control_type,'automationId':c.element_info.automation_id,'bounds':[c.rectangle().left,c.rectangle().top,c.rectangle().right,c.rectangle().bottom],'enabled':c.is_enabled()}
+    if c.element_info.control_type=='Edit':
+     try:item['value']=c.get_value()[:4000]
+     except Exception:pass
+    controls.append(item)
+   except Exception: pass
+  return {**info,'controls':controls,'observedAt':time.time()}
+ if op=='control':
+  window=Desktop(backend='uia').window(handle=int(a['handle']));kwargs={'title':str(a['name']),'control_type':str(a['controlType'])}
+  if a.get('automationId'):kwargs['auto_id']=a['automationId']
+  control=window.child_window(**kwargs);control.wait('ready',timeout=5);target=control.wrapper_object()
+  if getattr(target.element_info,'is_password',False):raise ValueError('Enter passwords yourself')
+  action=a['action'];verified=False
+  if action=='invoke':target.invoke()
+  elif action=='fill':target.set_edit_text(str(a['value']));verified=target.get_value()==str(a['value'])
+  elif action=='select':target.select(a.get('value')) if a.get('value') is not None else target.select()
+  elif action=='toggle':
+   desired=bool(a['value'])
+   if bool(target.get_toggle_state())!=desired:target.toggle()
+   verified=bool(target.get_toggle_state())==desired
+  elif action=='expand':target.expand()
+  elif action=='collapse':target.collapse()
+  elif action=='scroll':target.scroll(str(a.get('value','down')),'page',count=1)
+  else:raise ValueError('Unsupported control action')
+  captures.clear();return {'dispatched':True,'verified':verified}
+ if op=='capture':
+  from PIL import ImageGrab
+  import io,uuid,hashlib
+  h=int(a.get('handle') or win32gui.GetForegroundWindow())
+  if win32gui.IsIconic(h):raise ValueError('Restore the target window before visual interaction')
+  # ImageGrab captures visible pixels. Reject obscured target windows rather than mislabel their pixels.
+  if h!=win32gui.GetForegroundWindow():raise ValueError('Visual capture requires the target window in the foreground; use windows.focus first')
+  bounds=rect(h);img=ImageGrab.grab(bbox=tuple(bounds),all_screens=True);buffer=io.BytesIO();img.save(buffer,format='PNG')
+  capture_id=str(uuid.uuid4());captures[capture_id]={'handle':h,'bounds':bounds,'time':time.time(),'hash':hashlib.sha256(img.tobytes()).hexdigest()}
+  while len(captures)>8:captures.pop(next(iter(captures)))
+  return {'captureId':capture_id,'handle':h,'bounds':bounds,'width':img.width,'height':img.height,'dpi':ctypes.windll.user32.GetDpiForWindow(h),'timestamp':time.time(),'imageDataUrl':'data:image/png;base64,'+base64.b64encode(buffer.getvalue()).decode('ascii')}
+ if op=='focus':
+  h=int(a['handle']);win32gui.ShowWindow(h,9);win32gui.SetForegroundWindow(h);return {'handle':h,'verified':win32gui.GetForegroundWindow()==h}
+ if op=='input':
+  import hashlib
+  from PIL import ImageGrab
+  from pywinauto import mouse,keyboard
+  capture=captures.get(a['captureId'])
+  if not capture or time.time()-capture['time']>120:raise ValueError('Capture expired; observe again')
+  h=capture['handle'];bounds=capture['bounds']
+  if rect(h)!=bounds or win32gui.GetForegroundWindow()!=h:raise ValueError('Window geometry or focus changed; capture again')
+  if hashlib.sha256(ImageGrab.grab(bbox=tuple(bounds),all_screens=True).tobytes()).hexdigest()!=capture['hash']:raise ValueError('Pixels changed since capture; observe again')
+  def xy(p):
+   x=float(p['x']);y=float(p['y'])
+   if not (0<=x<=1000 and 0<=y<=1000):raise ValueError('Coordinates outside capture')
+   return (round(bounds[0]+x*(bounds[2]-bounds[0]-1)/1000),round(bounds[1]+y*(bounds[3]-bounds[1]-1)/1000))
+  action=a['action']
+  if action=='click':mouse.click(coords=xy(a))
+  elif action=='doubleClick':mouse.double_click(coords=xy(a))
+  elif action=='key':keyboard.send_keys(str(a['value']))
+  elif action=='text':keyboard.send_keys(''.join('{'+c+'}' if c in '+^%~(){}' else c for c in str(a['value'])),with_spaces=True,pause=.001)
+  elif action=='stroke':
+   points=a['points']
+   if not 2<=len(points)<=500:raise ValueError('Stroke needs 2-500 points')
+   mouse.press(coords=xy(points[0]))
+   try:
+    for point in points[1:]:
+     if rect(h)!=bounds or win32gui.GetForegroundWindow()!=h:raise ValueError('Window changed during stroke')
+     mouse.move(coords=xy(point));time.sleep(.005)
+   finally:mouse.release()
+  else:raise ValueError('Unsupported input')
+  captures.clear();return {'dispatched':True,'verified':False}
+ raise ValueError('Unknown desktop operation')
 
 def handle(op, a):
  if op=='ping': return {'ok':True}
+ if op in ['watch','windows','apps','launch','arrange','inspect','control','capture','input','focus']: return desktop_handle(op,a)
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
  if op=='voices':

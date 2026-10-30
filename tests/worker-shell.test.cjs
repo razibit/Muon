@@ -23,7 +23,7 @@ test('missing PowerShell is isolated to commands and does not stop voice worker 
  const worker=launch({MUON_PWSH_PATH:unavailable,MUON_WINDOWS_POWERSHELL_PATH:unavailable});t.after(()=>worker.close());
  await worker.ready;
  await assert.rejects(worker.call('command',{command:"Write-Output 'no-shell'"}),/PowerShell is unavailable/);
- assert.ok((await worker.call('state')).skills);
+ assert.ok((await worker.call('state')).tasks);
  assert.equal(await worker.call('voiceConfigure',{pauseMs:900,endPhrases:['go ahead']}),null);
 });
 
@@ -45,5 +45,5 @@ test('a command runner exit rejects the active command while the agent worker st
  await new Promise(resolve=>setTimeout(resolve,300));
  await worker.call('stop');
  const cancelled=await running;assert.match(cancelled.error?.message||'',/Command worker stopped/);
- assert.ok((await worker.call('state')).skills);
+ assert.ok((await worker.call('state')).tasks);
 });

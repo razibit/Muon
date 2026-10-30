@@ -1,0 +1,28 @@
+import {Worker} from 'node:worker_threads';
+import path from 'node:path';
+import {Store} from './store';
+import type {Procedure} from './graph';
+export const EMBEDDING_MODEL='Xenova/all-MiniLM-L6-v2@751bff37182d3f1213fa05d7196b954e230abad9:q8:384';
+export class Retriever {
+ private worker:Worker|null=null;private sequence=0;private epoch=0;private pending=new Map<number,{resolve:(x:number[])=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();private queue=Promise.resolve<any>(null);
+ private vectors:Map<string,number[]>|null=null;
+ constructor(private store:Store,private cache:string,private disabled=false,private warning:(m:string)=>void=()=>{}){}
+ embed(text:string):Promise<number[]>{
+  const epoch=this.epoch;const work=this.queue.then(()=>{if(epoch!==this.epoch)throw new Error('Encoder stopped');return this.encode(text);});this.queue=work.catch(()=>null);return work;
+ }
+ private encode(text:string):Promise<number[]>{
+  if(this.disabled)return Promise.reject(new Error('Encoder disabled for this fixture'));
+  if(!this.worker){this.worker=new Worker(path.join(__dirname,path.basename(__dirname)==='brain'?'../embedding-worker.cjs':'embedding-worker.cjs'),{workerData:{cache:this.cache,revision:EMBEDDING_MODEL.split('@')[1].split(':')[0]}});this.worker.on('message',m=>{const p=this.pending.get(m.id);if(p){clearTimeout(p.timer);this.pending.delete(m.id);m.error?p.reject(new Error(m.error)):p.resolve(m.vector);}});this.worker.on('error',e=>{for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(e);}this.pending.clear();this.worker=null;});}
+  return new Promise((resolve,reject)=>{const id=++this.sequence,timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('Embedding model timed out'));},120000);this.pending.set(id,{resolve,reject,timer});this.worker!.postMessage({id,text});});
+ }
+ async index(p:Procedure){if(this.disabled)return;try{const vector=await this.embed(p.title+' '+p.description);const key=`${p.id}@${p.version}`;await this.store.call('vector',{key,model:EMBEDDING_MODEL,vector});this.vectors?.set(key,vector);}catch(e:any){this.warning('Semantic index unavailable; using indexed labels. '+e.message);}}
+ async search(query:string):Promise<Procedure[]>{
+  const [procedures,lexical]=await Promise.all([this.store.call<Pick<Procedure,'id'|'version'|'status'>[]>('catalog'),this.store.call<string[]>('search',{query})]);
+  if(!procedures.length)return [];
+  const scores=new Map<string,number>();lexical.forEach((k,i)=>scores.set(k,0.3/(i+1)));
+  if(!this.disabled)try{const vector=await this.embed(query);if(!this.vectors){const saved=await this.store.call<any[]>('vectors');this.vectors=new Map(saved.filter(row=>row.model===EMBEDDING_MODEL).map(row=>[row.key,row.vector]));}for(const [key,stored] of this.vectors)if(stored.length===vector.length){const cosine=stored.reduce((sum:number,x:number,i:number)=>sum+x*vector[i],0);scores.set(key,(scores.get(key)||0)+cosine);}}catch(e:any){this.warning('Semantic retrieval unavailable; using indexed labels. '+e.message);}
+  const keys=procedures.filter(p=>p.status!=='stale'&&scores.has(`${p.id}@${p.version}`)).sort((a,b)=>(scores.get(`${b.id}@${b.version}`)||0)-(scores.get(`${a.id}@${a.version}`)||0)||b.version-a.version).slice(0,8).map(p=>`${p.id}@${p.version}`);
+  return this.store.call<Procedure[]>('candidates',{keys});
+ }
+ async close(){this.epoch++;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new Error('Encoder stopped'));}this.pending.clear();const worker=this.worker;this.worker=null;this.queue=Promise.resolve(null);await worker?.terminate();}
+}

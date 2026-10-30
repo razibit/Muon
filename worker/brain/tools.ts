@@ -1,0 +1,94 @@
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {createHash,randomUUID} from 'node:crypto';
+import {z} from 'zod';
+import {Store} from './store';
+import {ToolHost,ToolSpec,ToolContext} from './runtime';
+import {BrowserAdapter} from './browser';
+import {Processes} from './process';
+import {renderFilename} from '../core';
+import {accepts,valueType,ValueType} from './graph';
+
+export class Tools implements ToolHost {
+ private specs=new Map<string,ToolSpec>();readonly browser=new BrowserAdapter();private processes=new Processes();private taskId='';private watchers:fsSync.FSWatcher[]=[];private watched=new Set<string>();private invalidated:((prefix:string)=>void)|null=null;
+ constructor(private root:string,private dataDir:string,private store:Store,private native:(op:string,args?:any,timeout?:number)=>Promise<any>,private cancelNative:()=>Promise<void>,private takeover:(fn:(()=>void)|null)=>void){
+  const add=(name:string,description:string,effect:'read'|'write',parameters:Record<string,string>,execute:ToolSpec['execute'])=>this.specs.set(name,{name,description,effect,parameters,execute});
+  add('environment.observe','Read operating system, current windows and connected browser status.','read',{},async()=>({platform:os.platform(),release:os.release(),architecture:os.arch(),windows:await this.native('windows'),browserConnected:this.browser.connected,observedAt:Date.now()}));
+  add('apps.find','Find installed apps using Start-menu identities and executable registrations.','read',{query:'string'},async a=>this.native('apps',{query:String(a.query)}));
+  add('apps.launch','Launch an observed executable, shortcut or shell:AppsFolder identity. Verify readiness separately.','write',{target:'string: observed launch target',arguments:'string[] optional'},async a=>this.native('launch',a));
+  add('windows.inspect','Read window bounds, PID and accessible controls.','read',{handle:'number'},async a=>this.native('inspect',a));
+  add('windows.focus','Bring an observed window to the foreground for visual interaction.','write',{handle:'number'},async a=>this.native('focus',a));
+  add('windows.arrange','Set window rectangles directly.','write',{windows:'array of {handle,x,y,width,height}'},async a=>this.native('arrange',a));
+  add('windows.control','Reacquire an accessible control and invoke, fill, select, toggle, expand, collapse or scroll.','write',{handle:'number',name:'string',controlType:'string',automationId:'string optional',action:'invoke|fill|select|toggle|expand|collapse|scroll',value:'value optional'},async a=>this.native('control',a));
+  add('screen.capture','Capture the foreground window. Returns imageDataUrl, captureId and physical geometry.','read',{handle:'number optional'},async a=>this.native('capture',a));
+  add('screen.input','Apply a click, key, text or stroke using a fresh captureId. Coordinates normalized 0-1000 in that capture.','write',{captureId:'string',action:'click|doubleClick|key|text|stroke',x:'number optional',y:'number optional',points:'array of {x,y} optional',value:'string optional'},async a=>this.native('input',a,30000));
+  add('files.list','Inspect files in a user-selected folder, maximum 5000 entries.','read',{folder:'absolute path',recursive:'boolean optional'},async(a,c)=>{
+   const folder=path.resolve(a.folder),stack=[folder],files:any[]=[];while(stack.length&&files.length<5000){c.signal.throwIfAborted();const dir=stack.pop()!;for(const e of await fs.readdir(dir,{withFileTypes:true})){if(e.isSymbolicLink())continue;const p=path.join(dir,e.name);if(e.isDirectory()&&a.recursive)stack.push(p);else if(e.isFile()){const st=await fs.stat(p);files.push({path:p,name:e.name,size:st.size,mtime:st.mtimeMs});}if(files.length>=5000)break;}}
+   if(this.taskId&&!this.watched.has(folder))try{const w=fsSync.watch(folder,{recursive:!!a.recursive},()=>{this.invalidated?.('files.');void this.store.call('event',{taskId:c.taskId,kind:'observation.invalidated',data:{folder}}).catch(()=>{});});w.on('error',()=>{});this.watchers.push(w);this.watched.add(folder);}catch{}
+   return {folder,files,truncated:files.length>=5000,observedAt:Date.now()};
+  });
+  add('files.inspect','Read fresh file identity; optionally read UTF-8 text.','read',{path:'absolute path',readText:'boolean optional'},async a=>{const s=await fs.stat(a.path);return {path:path.resolve(a.path),size:s.size,mtime:s.mtimeMs,isFile:s.isFile(),...(a.readText&&s.size<=1000000?{text:await fs.readFile(a.path,'utf8')}:{})};});
+  add('files.rename','Rename without overwriting or pretending to convert a format; check expected identity.','write',{path:'absolute path',name:'filename',expectedSize:'number',expectedMtime:'number'},async a=>{
+   const source=path.resolve(a.path),name=renderFilename(String(a.name),{}),target=path.join(path.dirname(source),name),s=await fs.stat(source);
+   if(s.size!==a.expectedSize||s.mtimeMs!==a.expectedMtime)throw new Error('File changed since inspection');if(path.extname(source).toLowerCase()!==path.extname(target).toLowerCase())throw new Error('Use actual conversion to change file format');if(source===target)return {path:target,verified:true};
+   const hash=async(p:string)=>createHash('sha256').update(await fs.readFile(p)).digest('hex');const before=await hash(source);await fs.link(source,target);if(await hash(target)!==before)throw new Error('Rename verification failed; original retained');await fs.unlink(source);return {path:target,sha256:before,verified:!fsSync.existsSync(source)&&fsSync.existsSync(target)};
+  });
+  add('browser.connect','Connect a chosen existing Chrome/Edge profile through the Playwright extension.','write',{profile:'profile directory e.g. Default or Profile 1',channel:'chrome|msedge'},async(a,c)=>{const config=await this.store.call('config',{key:'browser'});return this.browser.connect(a.profile||config?.profile,a.channel||config?.channel||'chrome',c.signal);});
+  add('browser.observe','Read visible text and accessible structure of the selected tab.','read',{},async(a,c)=>this.browser.observe(a,c.signal));
+  add('browser.tabs','List current connected tabs.','read',{},async(a,c)=>this.browser.tabs(c.signal));
+  add('browser.select','Select an observed tab index.','write',{index:'number'},async(a,c)=>this.browser.select(a.index,c.signal));
+  add('browser.navigate','Navigate the selected tab to a known URL.','write',{url:'HTTP(S) URL'},async(a,c)=>this.browser.navigate(a.url,c.signal));
+  add('browser.act','Use a current semantic locator. Click/press/select/upload need subsequent verification.','write',{role:'observed ARIA role',name:'exact accessible name',action:'click|fill|press|select|check|upload',value:'string, boolean or file paths'},async(a,c)=>this.browser.act(a,c.signal));
+  add('memory.find','Read remembered entities and facts, including provenance.','read',{},async()=>this.store.call('memory'));
+  add('memory.remember','Save an entity fact. User provenance requires an exact task answer reference; otherwise inferred.','write',{entity:'{id,type,name,aliases:string[]}',predicate:'string',value:'any',evidenceRef:'ask output key optional',supersedes:'fact ID optional'},async(a,c)=>{const entity=z.object({id:z.string(),type:z.string(),name:z.string(),aliases:z.array(z.string())}).parse(a.entity);const confirmed=a.evidenceRef&&Object.hasOwn(c.userAnswers,a.evidenceRef)&&JSON.stringify(c.userAnswers[a.evidenceRef])===JSON.stringify(a.value);const r=await this.store.call('remember',{...a,entity,id:randomUUID(),source:confirmed?'user':'inferred',taskId:c.taskId});return {...r,verified:true};});
+  add('shell.run','Run PowerShell for a task. Inspect effects separately. Use script.prepare/test for reusable generated code.','write',{command:'PowerShell command',directory:'absolute working directory',timeoutMs:'number optional'},async(a,c)=>{
+   const command=z.string().min(1).max(12000).parse(a.command);if(/(?:npm\s+(?:i|install)|pip\s+install|winget\s+install|Install-Module|choco\s+install)/i.test(command))throw new Error('Use an explicit dependency installation approval');
+   const encoded=Buffer.from(command,'utf16le').toString('base64');const result=await this.processes.run(process.env.MUON_PWSH_PATH||'powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',encoded],'',c.signal,path.resolve(a.directory||this.dataDir),Math.min(Math.max(Number(a.timeoutMs)||30000,1000),120000));if(result.exitCode!==0)throw new Error(result.stderr||'Command failed');return {...result,verified:false};
+  });
+  add('dependency.install','Install an exact npm package into Muon runtime data only after a task question returned the exact approval phrase.','write',{package:'package name',version:'exact numeric version',approvalKey:'ask output key; answer must equal Install <package>@<version>'},async(a,c)=>{
+   if(!/^(@[a-z0-9_-]+\/)?[a-z0-9_-]+$/.test(a.package)||!/^\d+\.\d+\.\d+$/.test(a.version))throw new Error('Choose an exact package name and version');const spec=a.package+'@'+a.version;
+   if(c.userAnswers[a.approvalKey]!==`Install ${spec}`)throw new Error(`Ask the user to approve: Install ${spec}`);
+   const npm=process.env.MUON_NPM_CLI||path.join(path.dirname(process.env.MUON_NODE_PATH||'C:\\Program Files\\nodejs\\node.exe'),'node_modules','npm','bin','npm-cli.js');if(!fsSync.existsSync(npm))throw new Error('npm CLI unavailable; install the dependency manually');
+   const result=await this.processes.run(process.execPath,[npm,'install','--prefix',this.dataDir,'--ignore-scripts','--no-audit','--save-exact',spec],'',c.signal,this.dataDir,120000);if(result.exitCode)throw new Error('Dependency installation failed: '+result.stderr);return {package:spec,verified:true};
+  });
+  add('script.prepare','Persist JavaScript module code exporting async run(input). Check syntax, declared I/O, effects and dependencies.','write',{code:'string',inputs:'object',outputs:'object',effects:'string[]',dependencies:'string[]'},async(a,c)=>{
+   z.object({code:z.string().min(1).max(50000),inputs:z.record(valueType),outputs:z.record(valueType),effects:z.array(z.string()),dependencies:z.array(z.string())}).parse(a);
+   if(a.dependencies.some((d:string)=>{try{require.resolve(d,{paths:[this.dataDir]});return false;}catch{return true;}}))throw new Error('Dependency is unavailable in runtime data. Ask the user before installing it.');
+   if(/(?:npm\s+(?:i|install)|pip\s+install|winget\s+install|Install-Module|choco\s+install)/i.test(a.code))throw new Error('Installations require a separate user-approved dependency action');
+   const id=createHash('sha256').update(JSON.stringify(a)).digest('hex');const dir=path.join(this.dataDir,'scripts',id);await fs.mkdir(dir,{recursive:true});await fs.writeFile(path.join(dir,'module.mjs'),a.code);const check=await this.processes.run(process.execPath,['--check',path.join(dir,'module.mjs')],'',c.signal,dir);if(check.exitCode)throw new Error(check.stderr);await fs.writeFile(path.join(dir,'manifest.json'),JSON.stringify({...a,code:undefined,id,createdAt:new Date().toISOString(),fixturePassed:false}));return {id,syntaxValid:true,verified:true};
+  });
+  add('script.test','Run a prepared script against supplied fixture input and expected output, in a temporary working directory.','write',{id:'script ID',input:'object',expected:'object'},async(a,c)=>this.runScript(a,c,true));
+  add('script.run','Run a fixture-tested script with typed bindings. External effects need independent verification.','write',{id:'script ID',input:'object'},async(a,c)=>this.runScript(a,c,false));
+  add('api.read','Read an explicitly configured documented API with GET. Credentials stay in environment variables.','read',{service:'configured service ID',path:'relative endpoint'},async(a,c)=>this.requestService({...a,method:'GET'},c));
+  add('api.request','Call an explicitly configured documented API. Inspect effects separately with api.read.','write',{service:'configured service ID',path:'relative endpoint',method:'POST|PUT|PATCH|DELETE',body:'object optional'},async(a,c)=>this.requestService(a,c));
+ }
+ private async requestService(a:any,c:ToolContext){
+  const services=await this.store.call('config',{key:'services'})||[],service=services.find((s:any)=>s.id===a.service);if(!service)throw new Error('Configure this documented API in Settings first');
+  const url=new URL(a.path,service.baseUrl);if(url.origin!==new URL(service.baseUrl).origin)throw new Error('API endpoint must stay on configured origin');const method=String(a.method||'GET').toUpperCase();if(!service.methods.includes(method))throw new Error('Method is not configured for this service');
+  const headers:Record<string,string>={'Content-Type':'application/json'};if(service.tokenEnv){const key=process.env[service.tokenEnv];if(!key)throw new Error('API credential environment variable is missing');headers.Authorization=`Bearer ${key}`;}
+  const response=await fetch(url,{method,headers,body:method==='GET'?undefined:JSON.stringify(a.body),redirect:'error',signal:AbortSignal.any([c.signal,AbortSignal.timeout(30000)])});if(!response.ok){await response.body?.cancel();throw new Error(`Service returned HTTP ${response.status}`);}
+  const reader=response.body?.getReader(),chunks:Uint8Array[]=[];let size=0,truncated=false;
+  try{while(reader){const part=await reader.read();if(part.done)break;const remaining=40000-size;chunks.push(part.value.subarray(0,remaining));size+=part.value.length;if(size>=40000){truncated=true;await reader.cancel();break;}}}finally{reader?.releaseLock();}
+  const text=Buffer.concat(chunks).toString('utf8');let json:any;try{json=JSON.parse(text);}catch{}
+  return {status:response.status,text,json,truncated,observedAt:Date.now(),verified:method==='GET'};
+ }
+ catalog(){return [...this.specs.values()].map(({execute,...spec})=>spec);}
+ async run(name:string,args:any,context:ToolContext,readOnly:boolean){const tool=this.specs.get(name);if(!tool)throw new Error(`Unknown tool ${name}`);if(readOnly&&tool.effect!=='read')throw new Error('An observation cannot dispatch an effect');context.signal.throwIfAborted();const start=Date.now();try{const result=await tool.execute(args,context);await this.store.call('event',{taskId:context.taskId,kind:'tool.result',data:{tool:name,latencyMs:Date.now()-start,verified:result?.verified??null}});return result;}catch(e:any){if(/^(File changed since inspection|Use actual conversion|Capture expired|Pixels changed since capture|Window geometry or focus changed|Target missing or ambiguous)/.test(e.message))e.notDispatched=true;await this.store.call('event',{taskId:context.taskId,kind:'tool.error',data:{tool:name,message:e.message}});throw e;}}
+ private scriptDir(id:string){if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid script identity');return path.join(this.dataDir,'scripts',id);}
+ private async runScript(a:any,c:ToolContext,fixture:boolean){
+  const dir=this.scriptDir(a.id),manifest=JSON.parse(await fs.readFile(path.join(dir,'manifest.json'),'utf8'));if(!fixture&&!manifest.fixturePassed)throw new Error('Test this script before running it');
+  for(const [name,type] of Object.entries(manifest.inputs))if(!Object.hasOwn(a.input||{},name)||!accepts(type as ValueType,a.input[name]))throw new Error('Script input type mismatch: '+name);
+  const runner=path.join(dir,'runner.mjs');await fs.writeFile(runner,"import {run} from './module.mjs';let data='';for await(const part of process.stdin)data+=part;const result=await run(JSON.parse(data));process.stdout.write('\\nMUON_RESULT:'+JSON.stringify(result));");
+  const cwd=fixture?await fs.mkdtemp(path.join(os.tmpdir(),'muon-script-fixture-')):dir;
+  const result=await this.processes.run(process.execPath,[runner],JSON.stringify(a.input),c.signal,cwd);if(result.exitCode)throw new Error(result.stderr||`Script failed (${result.exitCode})`);const raw=result.stdout.split('\nMUON_RESULT:').at(-1);const value=JSON.parse(raw||'null');
+  for(const [name,type] of Object.entries(manifest.outputs))if(!Object.hasOwn(value||{},name)||!accepts(type as ValueType,value[name]))throw new Error('Script output type mismatch: '+name);
+  if(fixture){if(JSON.stringify(value)!==JSON.stringify(a.expected))throw new Error('Script fixture result did not match');manifest.fixturePassed=true;await fs.writeFile(path.join(dir,'manifest.json'),JSON.stringify(manifest));return {id:a.id,fixturePassed:true,verified:true};}
+  return {value,verified:false};
+ }
+ async startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(prefix:string)=>void){this.taskId=taskId;this.invalidated=onInvalidated||null;this.takeover(onTakeover);await this.native('watch',{enabled:true}).catch(()=>{});}
+ async endTask(){this.taskId='';this.invalidated=null;this.takeover(null);for(const w of this.watchers)w.close();this.watchers=[];this.watched.clear();await this.native('watch',{enabled:false}).catch(()=>{});}
+ async cancel(){await Promise.allSettled([this.processes.cancel(),this.browser.close(),this.cancelNative()]);}
+ async close(){await this.endTask();await this.cancel();}
+}
