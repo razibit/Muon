@@ -22,12 +22,16 @@ $old=New-Object MuonNativeMouse+Point
 [void][MuonNativeMouse]::GetCursorPos([ref]$old)
 $pressed=$false
 try {
-    [void][MuonNativeMouse]::SetCursorPos($StartX,$StartY)
-    Start-Sleep -Milliseconds 150
     $point=New-Object MuonNativeMouse+Point
-    [void][MuonNativeMouse]::GetCursorPos([ref]$point)
+    for($attempt=0;$attempt -lt 3;$attempt++){
+        [void][MuonNativeMouse]::SetCursorPos($StartX,$StartY)
+        [void][MuonNativeMouse]::GetCursorPos([ref]$point)
+        if([Math]::Abs($point.X-$StartX) -le 1 -and [Math]::Abs($point.Y-$StartY) -le 1){break}
+    }
     if([Math]::Abs($point.X-$StartX) -gt 1 -or [Math]::Abs($point.Y-$StartY) -gt 1){throw 'The test pointer could not reach the resize handle.'}
     if([MuonNativeMouse]::GetAncestor([MuonNativeMouse]::WindowFromPoint($point),2) -ne $window){throw 'The isolated mascot is not under the pointer.'}
+    [void][MuonNativeMouse]::GetCursorPos([ref]$point)
+    if([Math]::Abs($point.X-$StartX) -gt 1 -or [Math]::Abs($point.Y-$StartY) -gt 1){throw 'The pointer moved before the drag started.'}
     [MuonNativeMouse]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     $pressed=$true
     Start-Sleep -Milliseconds 200

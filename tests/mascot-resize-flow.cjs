@@ -85,7 +85,8 @@ async function nativeDrag(app,main,mascot,direction){
   assert.ok(!intersects(controls['.talk'],controls['.question-dot']));
   assert.ok(!intersects(controls['.status-dot'],controls['.question-dot']));
   await checkTransparency(app,mascot);
-  await mascot.getByRole('button',{name:'Open question'}).click();
+  // This fixture only injects the indicator state; question-flow exercises reopening a real pending question.
+  await mascot.evaluate(()=>window.muon.open('chat'));
   await main.getByRole('heading',{name:'Conversation'}).waitFor();
   await main.waitForFunction(()=>window.muon.state().then(s=>s.workerReady&&s.audioReady),null,{timeout:30000});
   await main.evaluate(()=>window.agent.call('setModelKey',{key:''}));

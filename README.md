@@ -30,6 +30,10 @@ The local MiniLM encoder downloads on first use and is cached. There is no local
 
 Give Muon an explicit task with the relevant location or app. For example: “Inspect the PDF in this folder and rename it according to the announcement in the connected browser.” Muon asks for missing personal choices. Answer in the clarification box or by voice. No workflows are preloaded as learned procedures.
 
+When a task needs your input, Muon shows the question in the floating mascot and in the desktop app. Select a single option to send it immediately, or enter a response and choose **Send answer**. **Other** appears when a choice permits a custom answer; lists and structured fields use **Send answer**. File and folder requests offer a chooser. When a question does not describe the fields of an object or list, enter a JSON object or array. Voice answers can use an unambiguous option label or letter; for multiple choices, use labels or letters separated by “and” or commas.
+
+**Later** collapses the floating question without answering it; select the mascot's question indicator or **Answer pending question** in the tray to reopen it. Even when the mascot is turned off, it appears temporarily for a new question and returns to its saved visibility setting afterward. Closing the main window leaves the prompt available; tray **Quit** exits Muon. After a restart, an interrupted task is paused; resume it in **Tasks** to restore its question.
+
 Show or hide the floating mascot using **Settings → Desktop → Show mascot** or the tray menu. Hiding it does not pause listening or tasks.
 
 Resize the floating mascot by dragging the small handle at its upper-left corner, or use **Settings → Desktop → Mascot size** for mouse, touch, or keyboard adjustment. The selected size is remembered; **Reset size** restores the original size, and **Mascot position → Reset** moves it back to the primary display. If a display is too small for the selected size, Muon fits the mascot to the available space while remembering your preference.
@@ -45,6 +49,7 @@ npm run check
 node tests/desktop-flow.cjs
 node tests/mascot-resize-flow.cjs
 node tests/mascot-visibility-flow.cjs
+node tests/question-flow.cjs
 node tests/brain-browser.cjs
 node tests/brain-workflow.cjs
 node tests/brain-native.cjs
@@ -52,7 +57,7 @@ node tests/brain-retrieval.cjs
 python tests/wake-flow.py
 ```
 
-The native and desktop probes open controlled windows. To test the resize handle with actual Windows pointer input, run `node tests/mascot-resize-flow.cjs --native`; this briefly moves the pointer over an isolated test mascot. The retrieval probe may download the pinned model. The following optional checks use the configured Meta API on synthetic data:
+The native and desktop probes open controlled windows. To test the resize handle with Windows pointer input, run `node tests/mascot-resize-flow.cjs --native`. To test the question prompt with Windows pointer and keyboard input and its file chooser, run `node tests/question-flow.cjs --native`. These briefly move the pointer over an isolated test mascot. The retrieval probe may download the pinned model. The following optional checks use the configured Meta API on synthetic data:
 
 ```powershell
 node tests/brain-live.cjs

@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {Store} from './store';
 import {Retriever} from './retrieval';
 import {Planner} from './model';
-import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,testPredicate,graphSlice} from './graph';
+import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,validateQuestionAnswer,testPredicate,graphSlice} from './graph';
 export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>};
 export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;execute:(args:any,context:ToolContext)=>Promise<any>};
 export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;}
@@ -104,7 +104,7 @@ export class Runtime {
     // Refresh the actual side of verification, preserving pre-action snapshots in results.
     await this.refresh(frame,node.kind==='verify'?{$ref:node.condition.ref}:node,signal,new Set(),['return','reason','call','branch'].includes(node.kind));const scope=this.scope(frame);frame.evidence||={};frame.id||=randomUUID();
     if(node.kind==='ask'){
-     task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:node.question,outputType:node.outputType,options:node.options,kind:'input'};task.status='waiting';await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',node.question);return;
+     task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:node.question,outputType:node.outputType,options:node.options,kind:'input',...(node.choices?{choices:node.choices}:{}),...(node.allowOther!==undefined?{allowOther:node.allowOther}:{}),...(node.selection?{selection:node.selection}:{}),...(node.inputSchema?{inputSchema:node.inputSchema}:{}),...(node.inputHint?{inputHint:node.inputHint}:{})};task.status='waiting';await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',node.question);return;
     }
     if(node.kind==='branch'){frame.nodeId=testPredicate(node.condition,scope)?node.next!:node.otherwise;}
     else if(node.kind==='call'){
@@ -180,7 +180,7 @@ export class Runtime {
   if(this.reservation)throw new Error('A task transition is still in progress');this.reservation=true;const epoch=this.epoch;let finish!:()=>void;this.creation=new Promise<void>(resolve=>finish=resolve);
   try{
   if(this.running)await this.running;if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');const t=this.active;if(!t||t.id!==taskId||t.status!=='waiting'||t.question?.id!==questionId)throw new Error('That question is no longer active');
-  if(!accepts(t.question.outputType,value))throw new Error(`Answer must be ${t.question.outputType}`);
+  validateQuestionAnswer(t.question,value);
   const f=t.frames[t.frames.length-1],n=f.procedure.nodes.find(x=>x.id===f.nodeId);if(n?.kind!=='ask')throw new Error('Question node changed');
   f.locals[n.output]=value;f.evidence||={};f.evidence[n.output]={nodeId:n.id,kind:'ask'};t.context.userAnswers={...t.context.userAnswers,[n.output]:value};f.nodeId=n.next!;t.question=null;t.status='running';this.invalidate();await this.save('question.answered',{nodeId:n.id,value});if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
   }finally{this.reservation=false;finish();this.creation=null;}

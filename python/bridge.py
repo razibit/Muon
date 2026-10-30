@@ -51,6 +51,11 @@ def physical_input_hook():
 threading.Thread(target=physical_input_hook,daemon=True).start()
 
 def desktop_handle(op,a):
+ if op=='muon_topmost':
+  h=int(a['handle']); owner=int(a['ownerPid'])
+  if not win32gui.IsWindow(h) or win32process.GetWindowThreadProcessId(h)[1]!=owner or win32gui.GetWindowText(h)!='Muon mascot':raise ValueError('Muon mascot window is unavailable')
+  win32gui.SetWindowPos(h,-1,0,0,0,0,0x13)
+  return {'topmost':bool(win32gui.GetWindowLong(h,-20)&8)}
  global watching
  from pywinauto import Desktop
  if op=='watch': watching=bool(a.get('enabled'));return {'watching':watching}
@@ -180,7 +185,7 @@ def desktop_handle(op,a):
 
 def handle(op, a):
  if op=='ping': return {'ok':True}
- if op in ['watch','windows','apps','launch','arrange','inspect','control','capture','input','focus']: return desktop_handle(op,a)
+ if op in ['watch','windows','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost']: return desktop_handle(op,a)
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
  if op=='voices':

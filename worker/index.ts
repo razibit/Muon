@@ -10,7 +10,7 @@ import {MetaPlanner,metaTransport,Planner} from './brain/model';
 import {Runtime} from './brain/runtime';
 import {Tools} from './brain/tools';
 import {installBrowserHost} from './brain/browser-bridge';
-import {validateGraph,parseAnswer} from './brain/graph';
+import {validateGraph,parseQuestionAnswer} from './brain/graph';
 import {killTree} from './brain/process';
 const root=process.env.AGENT_ROOT||process.cwd(),dataDir=process.env.AGENT_DATA||path.join(root,'user-data');
 fs.mkdirSync(dataDir,{recursive:true});
@@ -94,18 +94,20 @@ function startVoice(){
  if(voice)throw new Error('Voice is already active.');if(brain?.isRunning)throw new Error('Muon is still finishing the previous task. Wait for it to finish or stop it before starting another voice request.');if(!process.env.MODEL_API_KEY)throw new Error('Meta API key not configured.');
  speaking=false;emit('voiceSpeaking',false);
  const endpoint=process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_VOICE_URL?process.env.AGENT_TEST_VOICE_URL:'wss://api.meta.ai/v1/asr/realtime';
- const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;
+ const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;let turnQuestion:{taskId:string;id:string}|null|undefined;
+ const captureQuestion=()=>{const q=brain.current?.status==='waiting'?brain.current.question:null;return q?{taskId:q.taskId,id:q.id}:null;};
+ const sessionQuestion=captureQuestion();
  const commit=()=>{if(turnTimer)clearTimeout(turnTimer);turnTimer=null;const text=turnText.trim();turnText='';if(!text||!voiceRequested||epoch!==voiceEpoch||speaking)return;completed.clear();activeTurns.clear();turnOrder.clear();
-  speaking=true;emit('voiceProcessing',true);emit('utterance',text);
-  dispatchTracked('chat',{text,responseEpoch:epoch}).catch(err=>{if(epoch===voiceEpoch)emit('warning',err.message);}).finally(()=>{if(epoch!==voiceEpoch)return;speaking=false;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
+   const questionAtStart=turnQuestion===undefined?captureQuestion():turnQuestion;turnQuestion=undefined;speaking=true;emit('voiceProcessing',true);emit('utterance',text);
+   dispatchTracked('chat',{text,responseEpoch:epoch,questionAtStart}).catch(err=>{if(epoch!==voiceEpoch)return;const q=brain.current?.status==='waiting'?brain.current.question:null;if(questionAtStart&&q?.id===questionAtStart.id&&q.taskId===questionAtStart.taskId)emit('questionError',{taskId:q.taskId,questionId:q.id,message:err.message});else emit('warning',err.message);}).finally(()=>{if(epoch!==voiceEpoch)return;speaking=false;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
  };
  ws.on('open',()=>{ws.send(JSON.stringify({authorization:{accessToken:`Bearer ${process.env.MODEL_API_KEY}`},audioEncoding:'PCM_24KHZ',model:'muse-voice-transcribe-1.0',mode:'ENDPOINTING'}));});
  ws.on('message',data=>{try{if(epoch!==voiceEpoch)return;const e=JSON.parse(data.toString());
   if(e.sessionId)emit('voice','listening');
-  if(e.type==='speechStart'){const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
+  if(e.type==='speechStart'){if(turnQuestion===undefined)turnQuestion=captureQuestion();const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
   if(e.type==='speechEnd'){activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
   if(e.type==='transcript')emit('transcript',{text:e.transcript,final:e.final});
-  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
+  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){if(turnQuestion===undefined)turnQuestion=sessionQuestion;const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
   if(e.type==='error')emit('warning',`Voice service error: ${String(e.message||'unknown')}`);
  }catch{}});
  ws.on('error',()=>{if(epoch===voiceEpoch)emit('warning','Voice connection failed.');});
@@ -113,9 +115,11 @@ function startVoice(){
 }
 
 
-async function chat(text:string,responseEpoch?:number){
+async function chat(text:string,responseEpoch?:number,questionAtStart?:{taskId:string;id:string}|null){
  const startGeneration=generation;
- if(brain.current?.status==='waiting'&&brain.current.question){const q=brain.current.question;await brain.answer(q.taskId,q.id,parseAnswer(q.outputType,text));}
+ const current=brain.current?.status==='waiting'?brain.current.question:null;
+ if(responseEpoch!==undefined&&questionAtStart!==undefined&&((questionAtStart?.id||null)!==(current?.id||null)||(questionAtStart?.taskId||null)!==(current?.taskId||null)))throw new Error('The question changed while you were speaking. Please answer the current question.');
+ if(current){const q=current;await brain.answer(q.taskId,q.id,parseQuestionAnswer(q,text));}
  else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';await brain.submit(text,{browser});}
  await brain.wait();const task=brain.current;const reply=task?.result?.summary||task?.question?.question||task?.error||'Task started.';
  if(responseEpoch!==undefined&&responseEpoch===voiceEpoch)await say(reply,responseEpoch);return reply;
@@ -132,6 +136,7 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'state':return {tasks:await brain.list(),currentTask:brain.current,configured:!!process.env.MODEL_API_KEY,browser:tools.browser.connected,browserConfig:await store.call('config',{key:'browser'}),memory:await store.call('memory')};
  case 'submitTask':{const startGeneration=generation,browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)throw new Error('Task cancelled before execution');return brain.submit(String(a.text||''),{browser,...a.context});}
  case 'answerQuestion':return brain.answer(a.taskId,a.questionId,a.value);
+ case 'muonPromptTopmost':{const handle=Number(a.handle);if(!Number.isSafeInteger(handle)||handle<=0)throw new Error('Invalid Muon window handle.');return nativeCall('muon_topmost',{handle,ownerPid:process.ppid},5000);}
  case 'pauseTask':return brain.pause(a.taskId);
  case 'resumeTask':return brain.resume(a.taskId);
  case 'cancelTask':return brain.cancel(a.taskId);
@@ -148,7 +153,7 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'getServices':return store.call('config',{key:'services'});
  case 'fixtureSubmit':if(process.env.AGENT_TEST!=='1')throw new Error('Fixture operation is disabled');return brain.submit(a.text||'Fixture task',a.context||{},{procedure:validateGraph(a.procedure),inputs:a.inputs||{}});
  case 'command':if(process.env.AGENT_TEST!=='1')throw new Error('Submit a task to use command tools');return commandRun(String(a.command||''),String(a.directory||''));
- case 'chat':return chat(String(a.text||''),Number.isInteger(a.responseEpoch)?a.responseEpoch:undefined);
+ case 'chat':return chat(String(a.text||''),Number.isInteger(a.responseEpoch)?a.responseEpoch:undefined,a.questionAtStart);
  case 'setModelKey':process.env.MODEL_API_KEY=String(a.key||'');return {configured:!!process.env.MODEL_API_KEY};
  case 'audioHostReady':audioHostReady=!!a.ready;return null;
  case 'voiceConfigure':voicePauseMs=Math.max(300,Math.min(3000,Number(a.pauseMs)||900));endPhrases=Array.isArray(a.endPhrases)?a.endPhrases.filter((p:any)=>typeof p==='string'&&p.trim()).slice(0,12):endPhrases;selectedVoice=String(a.voiceId||'');return null;
