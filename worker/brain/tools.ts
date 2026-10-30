@@ -12,7 +12,7 @@ import {renderFilename} from '../core';
 import {accepts,valueType,ValueType} from './graph';
 
 export class Tools implements ToolHost {
- private specs=new Map<string,ToolSpec>();readonly browser=new BrowserAdapter();private processes=new Processes();private taskId='';private watchers:fsSync.FSWatcher[]=[];private watched=new Set<string>();private invalidated:((prefix:string)=>void)|null=null;
+ private specs=new Map<string,ToolSpec>();readonly browser=new BrowserAdapter();private processes=new Processes();private taskId='';private watchers:fsSync.FSWatcher[]=[];private watched=new Set<string>();private invalidated:((prefix:string,path?:string)=>void)|null=null;
  constructor(private root:string,private dataDir:string,private store:Store,private native:(op:string,args?:any,timeout?:number)=>Promise<any>,private cancelNative:()=>Promise<void>,private takeover:(fn:(()=>void)|null)=>void){
   const add=(name:string,description:string,effect:'read'|'write',parameters:Record<string,string>,execute:ToolSpec['execute'])=>this.specs.set(name,{name,description,effect,parameters,execute});
   add('environment.observe','Read operating system, current windows and connected browser status.','read',{},async()=>({platform:os.platform(),release:os.release(),architecture:os.arch(),windows:await this.native('windows'),browserConnected:this.browser.connected,observedAt:Date.now()}));
@@ -26,10 +26,15 @@ export class Tools implements ToolHost {
   add('screen.input','Apply a click, key, text or stroke using a fresh captureId. Coordinates normalized 0-1000 in that capture.','write',{captureId:'string',action:'click|doubleClick|key|text|stroke',x:'number optional',y:'number optional',points:'array of {x,y} optional',value:'string optional'},async a=>this.native('input',a,30000));
   add('files.list','Inspect files in a user-selected folder, maximum 5000 entries.','read',{folder:'absolute path',recursive:'boolean optional'},async(a,c)=>{
    const folder=path.resolve(a.folder),stack=[folder],files:any[]=[];while(stack.length&&files.length<5000){c.signal.throwIfAborted();const dir=stack.pop()!;for(const e of await fs.readdir(dir,{withFileTypes:true})){if(e.isSymbolicLink())continue;const p=path.join(dir,e.name);if(e.isDirectory()&&a.recursive)stack.push(p);else if(e.isFile()){const st=await fs.stat(p);files.push({path:p,name:e.name,size:st.size,mtime:st.mtimeMs});}if(files.length>=5000)break;}}
-   if(this.taskId&&!this.watched.has(folder))try{const w=fsSync.watch(folder,{recursive:!!a.recursive},()=>{this.invalidated?.('files.');void this.store.call('event',{taskId:c.taskId,kind:'observation.invalidated',data:{folder}}).catch(()=>{});});w.on('error',()=>{});this.watchers.push(w);this.watched.add(folder);}catch{}
+   if(this.taskId&&!this.watched.has(folder))try{const w=fsSync.watch(folder,{recursive:!!a.recursive},(_event,filename)=>{
+    const changed=filename?path.resolve(folder,String(filename)):undefined,internal=path.join(this.dataDir,'brain.sqlite').toLowerCase();
+    // The task journal must never invalidate itself and create an event/write feedback loop.
+    if(changed&&[internal,internal+'-wal',internal+'-shm'].includes(changed.toLowerCase()))return;
+    this.invalidated?.('files.',changed);if(changed)void this.store.call('event',{taskId:c.taskId,kind:'observation.invalidated',data:{folder,path:changed}}).catch(()=>{});
+   });w.on('error',()=>{});this.watchers.push(w);this.watched.add(folder);}catch{}
    return {folder,files,truncated:files.length>=5000,observedAt:Date.now()};
   });
-  add('files.inspect','Read fresh file identity; optionally read UTF-8 text.','read',{path:'absolute path',readText:'boolean optional'},async a=>{const s=await fs.stat(a.path);return {path:path.resolve(a.path),size:s.size,mtime:s.mtimeMs,isFile:s.isFile(),...(a.readText&&s.size<=1000000?{text:await fs.readFile(a.path,'utf8')}:{})};});
+  add('files.inspect','Read current path, exists, isFile, size and mtime; optionally UTF-8 text. A missing file returns exists:false; compare that boolean with true/false.','read',{path:'absolute path',readText:'boolean optional'},async a=>{const file=path.resolve(a.path);try{const s=await fs.stat(file);return {path:file,exists:true,size:s.size,mtime:s.mtimeMs,isFile:s.isFile(),...(a.readText&&s.isFile()&&s.size<=1000000?{text:await fs.readFile(file,'utf8')}:{})};}catch(e:any){if(e.code==='ENOENT')return {path:file,exists:false,isFile:false};throw e;}});
   add('files.rename','Rename without overwriting or pretending to convert a format; check expected identity.','write',{path:'absolute path',name:'filename',expectedSize:'number',expectedMtime:'number'},async a=>{
    const source=path.resolve(a.path),name=renderFilename(String(a.name),{}),target=path.join(path.dirname(source),name),s=await fs.stat(source);
    if(s.size!==a.expectedSize||s.mtimeMs!==a.expectedMtime)throw new Error('File changed since inspection');if(path.extname(source).toLowerCase()!==path.extname(target).toLowerCase())throw new Error('Use actual conversion to change file format');if(source===target)return {path:target,verified:true};
@@ -87,7 +92,7 @@ export class Tools implements ToolHost {
   if(fixture){if(JSON.stringify(value)!==JSON.stringify(a.expected))throw new Error('Script fixture result did not match');manifest.fixturePassed=true;await fs.writeFile(path.join(dir,'manifest.json'),JSON.stringify(manifest));return {id:a.id,fixturePassed:true,verified:true};}
   return {value,verified:false};
  }
- async startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(prefix:string)=>void){this.taskId=taskId;this.invalidated=onInvalidated||null;this.takeover(onTakeover);await this.native('watch',{enabled:true}).catch(()=>{});}
+ async startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(prefix:string,path?:string)=>void){this.taskId=taskId;this.invalidated=onInvalidated||null;this.takeover(onTakeover);await this.native('watch',{enabled:true}).catch(()=>{});}
  async endTask(){this.taskId='';this.invalidated=null;this.takeover(null);for(const w of this.watchers)w.close();this.watchers=[];this.watched.clear();await this.native('watch',{enabled:false}).catch(()=>{});}
  async cancel(){await Promise.allSettled([this.processes.cancel(),this.browser.close(),this.cancelNative()]);}
  async close(){await this.endTask();await this.cancel();}

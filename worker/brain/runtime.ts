@@ -5,7 +5,7 @@ import {Planner} from './model';
 import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,testPredicate,graphSlice} from './graph';
 export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>};
 export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;execute:(args:any,context:ToolContext)=>Promise<any>};
-export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;}
+export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;}
 const terminal=new Set(['completed','cancelled']);
 const normalized=(s:string)=>s.trim().replace(/\s+/g,' '); // Case-sensitive: never erase a filename/value distinction.
 const stable=(value:any):any=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value;
@@ -45,7 +45,7 @@ export class Runtime {
  private frame(procedure:Procedure,inputs:any,nodeId=procedure.entry):Frame{return {id:randomUUID(),procedure,nodeId,inputs,locals:{},visits:{},evidence:{}};}
  private launch(work:(signal:AbortSignal)=>Promise<void>){
   const controller=new AbortController();this.controller=controller;
-  this.running=(async()=>{try{await this.tools.startTask(this.active!.id,()=>{if(!controller.signal.aborted)void this.pause(this.active!.id,'Paused after physical input.').catch(()=>{});},prefix=>this.invalidate(prefix));await work(controller.signal);}
+  this.running=(async()=>{try{await this.tools.startTask(this.active!.id,()=>{if(!controller.signal.aborted)void this.pause(this.active!.id,'Paused after physical input.').catch(()=>{});},(prefix,path)=>this.invalidate(prefix,path));await work(controller.signal);}
    catch(e:any){if(!controller.signal.aborted&&this.active){this.active.status='blocked';this.active.error=String(e.message||e);await this.save('task.blocked',{error:this.active.error});this.emit('reply',this.active.error);}}
    finally{await this.tools.endTask().catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
  }
@@ -60,21 +60,36 @@ export class Runtime {
   if(!value||typeof value!=='object')return [];if(Array.isArray(value))return value.flatMap(v=>this.references(v));
   return Object.entries(value).flatMap(([k,v])=>((k==='$ref'||k==='ref')&&typeof v==='string'&&v.startsWith('locals.'))?[v.split('.')[1]]:this.references(v));
  }
- private observedStep(frame:Frame,value:any){const steps=this.references(value).map(key=>frame.evidence?.[key]?.observedStep).filter((x):x is number=>x!==undefined);return steps.length?Math.min(...steps):undefined;}
- private invalidate(prefix=''){
+ private observedStep(frame:Frame,value:any){const steps=this.references(value).map(key=>frame.evidence?.[key]?.baseline?undefined:frame.evidence?.[key]?.observedStep).filter((x):x is number=>x!==undefined);return steps.length?Math.min(...steps):undefined;}
+ private historical(frame:Frame,value:any,seen=new Set<string>()){
+  for(const key of this.references(value)){if(seen.has(key))continue;seen.add(key);const e=frame.evidence?.[key];if(!e)continue;e.baseline=true;const source=frame.procedure.nodes.find(n=>n.id===e.nodeId);if(source?.kind==='reason')this.historical(frame,source.context,seen);}
+ }
+ private gapInputs(frame:Frame,values:Record<string,any>){
+  const equal=(a:any,b:any)=>typeof a===typeof b&&JSON.stringify(a)===JSON.stringify(b);
+  return Object.fromEntries(Object.entries(values).map(([name,value])=>{
+   // Reuse a renewable caller binding when its identity is unambiguous. Keep constants literal.
+   for(const [scope,entries] of [['inputs',frame.inputs],['locals',frame.locals]] as const){
+    if(Object.hasOwn(entries,name)&&equal(entries[name],value))return [name,{$ref:`${scope}.${name}`}];
+    const matching=Object.entries(entries).filter(([,entry])=>equal(entry,value));if(matching.length===1)return [name,{$ref:`${scope}.${matching[0][0]}`}];
+   }
+   return [name,value];
+  }));
+ }
+ private invalidate(prefix='',changedPath?:string){
   for(const frame of this.active?.frames||[])for(const [key,e] of Object.entries(frame.evidence||{})){
    const source=frame.procedure.nodes.find(n=>n.id===e.nodeId);
+   if(changedPath&&source?.kind==='observe'&&source.tool==='files.inspect'&&frame.locals[key]?.path?.toLowerCase()!==changedPath.toLowerCase())continue;
    if(e.observedStep!==undefined&&(!prefix||source?.kind==='observe'&&source.tool.startsWith(prefix)||source?.kind==='reason'||source?.kind==='call'))e.stale=true;
   }
  }
- private async refresh(frame:Frame,value:any,signal:AbortSignal,seen=new Set<string>()){
+ private async refresh(frame:Frame,value:any,signal:AbortSignal,seen=new Set<string>(),preserveBaselines=false){
   for(const key of new Set(this.references(value))){
-   const evidence=frame.evidence?.[key];if(!evidence?.stale)continue;if(seen.has(key))throw new Error('Circular observation dependency');seen.add(key);
+   const evidence=frame.evidence?.[key];if(!evidence?.stale||preserveBaselines&&evidence.baseline)continue;if(seen.has(key))throw new Error('Circular observation dependency');seen.add(key);
    const source=frame.procedure.nodes.find(n=>n.id===evidence.nodeId);if(!source||!['observe','reason'].includes(source.kind))throw new Error(`Stale subprocedure output ${key}; inspect its current state before reuse`);
-   await this.refresh(frame,source,signal,seen);this.check(signal);
+   await this.refresh(frame,source,signal,seen,preserveBaselines);this.check(signal);
    if(source.kind==='observe')frame.locals[key]=await this.tools.run(source.tool,bind(source.args,this.scope(frame)),this.context(signal),true);
    else if(source.kind==='reason'){const result=await this.planner.reason(source.instruction,bind(source.context,this.scope(frame)),signal);if(!accepts(source.outputType,result))throw new Error('Refreshed reasoning result has the wrong type');frame.locals[key]=result;}
-   this.check(signal);evidence.observedStep=source.kind==='observe'?this.active!.steps:this.observedStep(frame,source);evidence.stale=false;seen.delete(key);await this.save('observation.refreshed',{nodeId:source.id,output:key});
+   this.check(signal);evidence.observedStep=source.kind==='observe'?this.active!.steps:this.observedStep(frame,source);evidence.stale=false;evidence.baseline=false;seen.delete(key);await this.save('observation.refreshed',{nodeId:source.id,output:key});
   }
  }
  private async execute(signal:AbortSignal){
@@ -85,7 +100,9 @@ export class Runtime {
    const count=(frame.visits[node.id]||0)+1;if(count>node.maxVisits)throw new Error(`Visit limit reached: ${node.label}`);frame.visits[node.id]=count;
    await this.save('node.started',{nodeId:node.id,kind:node.kind,label:node.label});
    try{
-    await this.refresh(frame,node,signal);const scope=this.scope(frame);frame.evidence||={};frame.id||=randomUUID();
+    // A comparison's expected value and an action's prior inputs are historical evidence.
+    // Refresh the actual side of verification, preserving pre-action snapshots in results.
+    await this.refresh(frame,node.kind==='verify'?{$ref:node.condition.ref}:node,signal,new Set(),['return','reason','call','branch'].includes(node.kind));const scope=this.scope(frame);frame.evidence||={};frame.id||=randomUUID();
     if(node.kind==='ask'){
      task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:node.question,outputType:node.outputType,options:node.options,kind:'input'};task.status='waiting';await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',node.question);return;
     }
@@ -107,12 +124,12 @@ export class Runtime {
      task.context.completedGraphs=[...(task.context.completedGraphs||[]),frame].slice(-16);
      await this.store.call('promote',{id:frame.procedure.id,version:frame.procedure.version,taskId:task.id});task.frames.pop();
      if(task.frames.length){const parent=task.frames[task.frames.length-1];parent.evidence||={};parent.evidence[frame.callerOutput!]={nodeId:parent.nodeId,kind:'call',observedStep:this.observedStep(frame,node.values)};parent.locals[frame.callerOutput!]=frame.callerResultPath?readRef(values,frame.callerResultPath):values;parent.nodeId=frame.callerNext!;}
-     else{task.result={values,summary:node.summary};task.status='completed';task.question=null;task.pendingAction=null;const initial=task.context.initial;if(initial)await this.store.call('saveBinding',{request:task.context.requestKey||requestKey(task.request,{}),...initial});await this.save('task.completed',task.result);this.emit('question',null);this.emit('reply',node.summary||'Completed and verified.');return;}
+     else{task.result={values,summary:node.summary};task.status='completed';task.question=null;task.pendingAction=null;task.error=null;const initial=task.context.initial;if(initial)await this.store.call('saveBinding',{request:task.context.requestKey||requestKey(task.request,{}),...initial});await this.save('task.completed',task.result);this.emit('question',null);this.emit('reply',node.summary||'Completed and verified.');return;}
     }
     else{
      if(node.kind==='action')for(const condition of node.preconditions)if(!testPredicate(condition,scope))throw new Error('Action prerequisite is stale or missing');
      const args=bind(node.args,scope);
-     if(node.kind==='action'){task.pendingAction={nodeId:node.id,tool:node.tool,args,at:new Date().toISOString()};await this.save('action.dispatched',task.pendingAction);}
+     if(node.kind==='action'){this.historical(frame,node.args);task.pendingAction={nodeId:node.id,tool:node.tool,args,at:new Date().toISOString()};await this.save('action.dispatched',task.pendingAction);}
      const value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:scope,userAnswers:task.context.userAnswers||{}},node.kind==='observe');this.check(signal);
      frame.locals[node.output]=value;task.pendingAction=null;frame.nodeId=node.next!;
      frame.evidence[node.output]={nodeId:node.id,kind:node.kind,...(node.kind==='observe'?{observedStep:task.steps}:{})};
@@ -138,7 +155,7 @@ export class Runtime {
   if(restoreOutput&&!proposal.procedure.outputs.some(p=>p.name==='replacement'))throw new Error('Repair did not preserve the required output contract');
   if(node.kind==='branch'&&!proposal.procedure.outputs.some(p=>p.name==='decision'&&p.type==='boolean'))throw new Error('Repair did not preserve the branch decision');
   // The replaced node becomes a version-pinned call in a NEW task-local graph revision.
-  const original=frame.procedure;const branchId='repair_'+randomUUID().replace(/-/g,'').slice(0,12);const replacement:any={id:node.id,label:node.label,kind:'call',procedureId:proposal.procedure.id,version:proposal.procedure.version,args:proposal.inputs,output:'output' in node?node.output:'repairResult',next:node.kind==='branch'?branchId:node.next,maxVisits:Math.max(node.maxVisits,2),...(restoreOutput?{resultPath:'replacement'}:{})};
+  const original=frame.procedure;const branchId='repair_'+randomUUID().replace(/-/g,'').slice(0,12);const replacement:any={id:node.id,label:node.label,kind:'call',procedureId:proposal.procedure.id,version:proposal.procedure.version,args:this.gapInputs(frame,proposal.inputs),output:'output' in node?node.output:'repairResult',next:node.kind==='branch'?branchId:node.next,maxVisits:Math.max(node.maxVisits,2),...(restoreOutput?{resultPath:'replacement'}:{})};
   const latest=await this.store.call<number>('latestVersion',{id:original.id});
   const nodes=original.nodes.map(n=>n.id===node.id?replacement:n);if(node.kind==='branch')nodes.push({id:branchId,label:node.label,kind:'branch',condition:{ref:'locals.repairResult.decision',op:'truthy'},next:node.next,otherwise:node.otherwise,maxVisits:node.maxVisits});
   const revised=validateGraph({...original,version:Math.max(latest,original.version)+1,origin:'repaired',status:'candidate',nodes});
@@ -169,7 +186,7 @@ export class Runtime {
   try{
   if(this.running)throw new Error('A task is still running');if(this.active&&this.active.id!==id&&!terminal.has(this.active.status))throw new Error('Finish or cancel the current task first');
   const t=await this.get(id);if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');if(!t||!['paused','blocked','waiting'].includes(t.status))throw new Error('Task cannot be resumed');this.active=t;
-  this.invalidate();if(t.question){t.status='waiting';await this.save();this.emit('question',t.question);return t;}
+  this.invalidate();t.error=null;if(t.question){t.status='waiting';await this.save();this.emit('question',t.question);return t;}
   t.status='running';await this.save('task.resumed');if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.launch(async signal=>{
    if(t.pendingAction){const pending=t.pendingAction;const observation=await this.tools.run('environment.observe',{}, {taskId:id,signal,source:'agent',facts:{},userAnswers:{}},true);t.context.recovery={pending,observation};const f=t.frames.at(-1)!;if(!f)throw new Error('Interrupted task has no execution frame');const n=f.procedure.nodes.find(x=>x.id===f.nodeId)!;await this.expand(f,n,'Inspect and reconcile the interrupted action using current state. Do not repeat an effect that already occurred. Ask the user if the outcome cannot be determined. Restore the original output binding shape.',signal);t.pendingAction=null;}
    if(!t.frames.length){const candidates=await this.retriever.search(t.request),p=await this.planner.plan(t,candidates,this.tools.catalog(),signal);this.check(signal);await this.register(p.procedure,t.id);validateBindings(p.procedure.inputs,p.inputs);t.context.initial={procedureId:p.procedure.id,version:p.procedure.version,inputs:p.inputs};t.frames=[this.frame(p.procedure,p.inputs)];}

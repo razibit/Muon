@@ -72,6 +72,13 @@ test('newly discovered subpath rewires a new revision; next run reuses the disco
  await brain.submit('discover');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(plans,2);assert.equal((await store.call('procedure',{id:gap.id,version:2})).nodes[0].kind,'call');
  await brain.submit('discover');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(plans,2);assert.equal((await store.call('procedure',{id:gap.id,version:1})).nodes[0].kind,'learn');
 });
+
+test('a learned gap keeps caller input bindings when reused with a changed folder',async t=>{
+ const main=procedure([{id:'gap',kind:'learn',label:'Learn folder step',instruction:'Read the supplied folder',output:'found',next:'done'},ret({folder:{$ref:'locals.found.folder'}})],{inputs:[port('folder')],outputs:[port('folder')]});
+ const child=procedure([ret({folder:{$ref:'inputs.folder'}})],{inputs:[port('folder')],outputs:[port('folder')]});const {brain,store}=await runtime(t,{plan:async()=>({procedure:child,inputs:{folder:'first'}})});
+ await brain.submit('learn folder',{},{procedure:main,inputs:{folder:'first'}});await brain.wait();assert.equal(brain.current.result.values.folder,'first');const revised=await store.call('procedure',{id:main.id,version:2});assert.deepEqual(revised.nodes[0].args.folder,{$ref:'inputs.folder'});
+ const wrapper=procedure([{id:'call',kind:'call',label:'Reuse changed binding',procedureId:revised.id,version:revised.version,args:{folder:'second'},output:'result',next:'done'},ret({folder:{$ref:'locals.result.folder'}})],{outputs:[port('folder')]});await brain.submit('use another folder',{},{procedure:wrapper,inputs:{}});await brain.wait();assert.equal(brain.current.result.values.folder,'second');
+});
 test('an uncertain action is blocked without replay; cancellation stops later nodes',async t=>{
  const p=procedure([{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);let writes=0;
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>{writes++;throw new Error('Connection lost after dispatch');}});
@@ -155,6 +162,14 @@ test('file tool rejects stale identity and extension conversion, then verifies a
  await assert.rejects(tools.run('files.rename',{path:file,name:'final.pdf',expectedSize:1,expectedMtime:s.mtimeMs},context,false),/changed/);
  await assert.rejects(tools.run('files.rename',{},context,true),/observation/);
  const result=await tools.run('files.rename',{path:file,name:'final.pdf',expectedSize:s.size,expectedMtime:s.mtimeMs},context,false);assert.equal(result.verified,true);assert.equal(fs.existsSync(file),false);assert.equal(fs.readFileSync(result.path,'utf8'),'%PDF-1.4\nfixture');
+ assert.equal((await tools.run('files.inspect',{path:file},context,true)).exists,false,'absence is an observation, not an execution failure');
+});
+
+test('watched rename preserves before-action evidence for comparison and return',async t=>{
+ const {store,folder}=await storage(t),source=path.join(folder,'draft.pdf');fs.writeFileSync(source,'Synthetic PDF fixture');const tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});
+ const p=procedure([{id:'list',kind:'observe',label:'Watch folder',tool:'files.list',args:{folder},output:'listing',next:'before'},{id:'before',kind:'observe',label:'Before',tool:'files.inspect',args:{path:source},output:'before',next:'rename'},{id:'rename',kind:'action',label:'Rename',tool:'files.rename',args:{path:source,name:'final.pdf',expectedSize:{$ref:'locals.before.size'},expectedMtime:{$ref:'locals.before.mtime'}},output:'renamed',next:'after'},{id:'after',kind:'observe',label:'After',tool:'files.inspect',args:{path:{$ref:'locals.renamed.path'}},output:'after',next:'check'},{id:'check',kind:'verify',label:'Compare before and after',condition:{ref:'locals.after.size',op:'equals',value:{$ref:'locals.before.size'}},message:'Size changed',next:'done'},ret({original:{$ref:'locals.before'},final:{$ref:'locals.after'}})],{outputs:[port('original','object'),port('final','object')]});
+ const brain=new Runtime(store,{search:async()=>[],index:async()=>{},close:async()=>{}},{plan:async()=>({procedure:p,inputs:{}})},tools,()=>{});t.after(()=>brain.close());await brain.initialize();await brain.submit('Rename and preserve original evidence');await brain.wait();assert.equal(brain.current.status,'completed',brain.current.error);assert.equal(brain.current.result.values.original.path,source);assert.equal(fs.existsSync(source),false);assert.equal(brain.current.result.values.original.size,brain.current.result.values.final.size);
+ const events=await store.call('events',{taskId:brain.current.id});assert.ok(events.length<100,'journal changes do not feed back into the watcher');
 });
 test('generated scripts require fixtures, validate output and retain a versioned artifact',async t=>{
  const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());const c={taskId:'script-test',signal:new AbortController().signal,source:'agent',userAnswers:{},facts:{}};

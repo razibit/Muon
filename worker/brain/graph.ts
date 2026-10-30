@@ -79,7 +79,7 @@ export function validateGraph(raw:unknown,lookup?:(id:string,version:number)=>Pr
  return p;
 }
 
-export type Evidence={nodeId:string;kind:'observe'|'reason'|'call'|'action'|'ask';observedStep?:number;stale?:boolean};
+export type Evidence={nodeId:string;kind:'observe'|'reason'|'call'|'action'|'ask';observedStep?:number;stale?:boolean;baseline?:boolean};
 export type Frame={id?:string;procedure:Procedure;nodeId:string;inputs:Record<string,any>;locals:Record<string,any>;visits:Record<string,number>;evidence?:Record<string,Evidence>;callerOutput?:string;callerNext?:string;callerResultPath?:string};
 export type TaskStatus='planning'|'running'|'waiting'|'paused'|'blocked'|'completed'|'cancelled';
 export type Question={id:string;taskId:string;nodeId:string;question:string;outputType:ValueType;options:string[];kind:'input'|'recovery'};

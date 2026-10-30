@@ -3,28 +3,28 @@
   "records": [
     {
       "case": "cold learn",
-      "milliseconds": 1311,
+      "milliseconds": 1631,
       "plans": 2,
       "reasonCalls": 1,
       "planRevision": 2
     },
     {
       "case": "changed folder/input",
-      "milliseconds": 1287,
+      "milliseconds": 1216,
       "plans": 3,
       "reasonCalls": 2,
       "planRevision": 1
     },
     {
       "case": "changed browser control repair",
-      "milliseconds": 2387,
+      "milliseconds": 2323,
       "plans": 4,
       "reasonCalls": 3,
       "planRevision": 2
     },
     {
       "case": "reuse repaired path",
-      "milliseconds": 2373,
+      "milliseconds": 2319,
       "plans": 4,
       "reasonCalls": 4,
       "planRevision": 1
