@@ -3,7 +3,7 @@ import {fork,ChildProcess} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {defaults,sanitizeSettings,restorePosition,MuonSettings,VoiceState} from './settings';
+import {defaults,sanitizeSettings,restorePosition,sanitizeMascotScale,mascotSize,fitMascotSize,clampPosition,resizeScaleFromDrag,MuonSettings,VoiceState,Point,Rectangle} from './settings';
 
 app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
 if(process.env.MUON_TEST_USER_DATA)app.setPath('userData',process.env.MUON_TEST_USER_DATA);
@@ -11,7 +11,10 @@ const instanceLocked=process.env.MUON_TEST_INSTANCE==='1'||app.requestSingleInst
 if(!instanceLocked)app.quit();
 let mainWindow:BrowserWindow|null=null, mascot:BrowserWindow|null=null, audioHost:BrowserWindow|null=null,tray:Tray|null=null,worker:ChildProcess|null=null;
 let quitting=false,settings:MuonSettings={...defaults},phase:VoiceState='idle',taskStatus='Ready',hasQuestion=false,workerReady=false,audioReady=false,wakeReady=false,paused=false;
-let voiceQueue:string[]=[],ring:string[]=[],audioTimer:NodeJS.Timeout|null=null,connectionTimer:NodeJS.Timeout|null=null,idleTimer:NodeJS.Timeout|null=null,mascotSaveTimer:NodeJS.Timeout|null=null;
+let voiceQueue:string[]=[],ring:string[]=[],audioTimer:NodeJS.Timeout|null=null,connectionTimer:NodeJS.Timeout|null=null,idleTimer:NodeJS.Timeout|null=null,mascotSaveTimer:NodeJS.Timeout|null=null,mascotSizeSaveTimer:NodeJS.Timeout|null=null;
+let mascotReady=false;
+let mascotSizeInfo={scale:defaults.mascotScale,effectiveScale:defaults.mascotScale,limited:false};
+let mascotResize:{source:'slider';anchor:Point}|{source:'handle';anchor:Point;start:Point;startScale:number}|null=null;
 let startupKey:string|undefined;let captureActive=false,activeCaptureId='';let captureWaiter:{requestId:string;resolve:()=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout}|null=null;let devices:any={microphones:[],speakers:[]};let reconnects=0;let explicitlyStopping=false,voiceLifecycle=0,stoppingTask:Promise<void>|null=null;
 let workerStarting:Promise<void>|null=null,workerFailures=0;
 const pending=new Map<string,{resolve:(v:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
@@ -19,6 +22,8 @@ const settingsFile=()=>path.join(app.getPath('userData'),'muon-settings.json');
 const keyFile=()=>path.join(app.getPath('userData'),'muon-model-key.bin');
 function saveSettings(){const file=settingsFile(),tmp=file+'.tmp';fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(tmp,JSON.stringify(settings,null,2));fs.renameSync(tmp,file);}
 function loadSettings(){try{settings=sanitizeSettings({...defaults,...JSON.parse(fs.readFileSync(settingsFile(),'utf8'))});}catch{settings={...defaults};}}
+function saveSettingsNow(){if(mascotSizeSaveTimer)clearTimeout(mascotSizeSaveTimer);mascotSizeSaveTimer=null;saveSettings();}
+function scheduleMascotSizeSave(){if(mascotSizeSaveTimer)clearTimeout(mascotSizeSaveTimer);mascotSizeSaveTimer=setTimeout(()=>{mascotSizeSaveTimer=null;try{saveSettings();}catch(error:any){emitMain('warning','Could not save mascot size: '+String(error?.message||error));}},400);}
 function loadKey(){try{if(fs.existsSync(keyFile())&&safeStorage.isEncryptionAvailable())startupKey=safeStorage.decryptString(fs.readFileSync(keyFile()));}catch{startupKey=undefined;}}
 function emitMain(event:string,data:any){if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('agent:event',{event,data});}
 function emitMascot(){if(mascot&&!mascot.isDestroyed())mascot.webContents.send('muon:state',{phase,hasQuestion,mode:settings.activation});}
@@ -110,23 +115,53 @@ function stopTask():Promise<void>{
  task.finally(()=>{if(stoppingTask===task)stoppingTask=null;}).catch(()=>{});return task;
 }
 function updateMenu(){
- const items:Electron.MenuItemConstructorOptions[]=[{label:'Open Muon',click:()=>showMain()},{label:'Settings',click:()=>showMain('settings')},{type:'separator'},{label:'Talk',click:()=>beginVoice('tap').catch(showError)},{label:'Pause listening',click:()=>pauseListening().catch(showError)},{label:'Stop task',click:()=>stopTask().catch(showError)},{type:'separator'},{label:'Quit',click:()=>{quitting=true;app.quit();}}];
+ const items:Electron.MenuItemConstructorOptions[]=[{label:'Open Muon',click:()=>showMain()},{label:'Settings',click:()=>showMain('settings')},{label:'Show mascot',type:'checkbox',checked:settings.mascotVisible,click:item=>{try{setMascotVisible(item.checked);}catch(error:any){emitMain('warning','Could not save mascot visibility: '+String(error?.message||error));updateMenu();}}},{type:'separator'},{label:'Talk',click:()=>beginVoice('tap').catch(showError)},{label:'Pause listening',click:()=>pauseListening().catch(showError)},{label:'Stop task',click:()=>stopTask().catch(showError)},{type:'separator'},{label:'Quit',click:()=>{quitting=true;app.quit();}}];
  tray?.setContextMenu(Menu.buildFromTemplate(items));return Menu.buildFromTemplate(items);
+}
+function setMascotVisible(visible:boolean){
+ settings={...settings,mascotVisible:visible};saveSettingsNow();
+ if(mascot&&!mascot.isDestroyed()){if(visible&&mascotReady){applyMascotGeometry();mascot.showInactive();emitMascot();}else if(!visible){mascotResize=null;mascot.hide();}}
+ emitMain('settings',settings);updateMenu();
 }
 function showMain(view?:string){if(!mainWindow||mainWindow.isDestroyed())return;mainWindow.setSkipTaskbar(false);mainWindow.show();mainWindow.focus();if(view)mainWindow.webContents.send('muon:navigate',view);}
 function hideMain(){if(!mainWindow||mainWindow.isDestroyed())return;mainWindow.hide();mainWindow.setSkipTaskbar(true);}
+function displayForMascot(bounds:Rectangle|null){
+ const primary=screen.getPrimaryDisplay();if(!bounds)return {display:primary,intersects:false};
+ let display=primary,overlap=0;
+ for(const candidate of screen.getAllDisplays()){
+  const d=candidate.bounds,width=Math.max(0,Math.min(bounds.x+bounds.width,d.x+d.width)-Math.max(bounds.x,d.x)),height=Math.max(0,Math.min(bounds.y+bounds.height,d.y+d.height)-Math.max(bounds.y,d.y));
+  if(width*height>overlap){overlap=width*height;display=candidate;}
+ }
+ return {display,intersects:overlap>0};
+}
+function mascotAnchor():Point {const b=mascot!.getBounds();return {x:b.x+b.width,y:b.y+b.height};}
+function applyMascotGeometry(anchor?:Point,reset=false){
+ if(!mascot||mascot.isDestroyed())return;
+ const before=mascot.getBounds(),match=reset?{display:screen.getPrimaryDisplay(),intersects:false}:displayForMascot(before),area=match.display.workArea;
+ const fitted=fitMascotSize(settings.mascotScale,area),size={width:fitted.width,height:fitted.height};
+ const desired=reset||!match.intersects?{x:area.x+area.width-size.width-20,y:area.y+area.height-size.height-20}:anchor?{x:anchor.x-size.width,y:anchor.y-size.height}:{x:before.x,y:before.y};
+ const target={...clampPosition(desired,area,size),...size};
+ if(Math.abs(before.x-target.x)>1||Math.abs(before.y-target.y)>1||Math.abs(before.width-target.width)>1||Math.abs(before.height-target.height)>1)mascot.setBounds(target);
+ const actual=mascot.getBounds();settings={...settings,mascotPosition:{x:actual.x,y:actual.y}};
+ mascotSizeInfo={scale:settings.mascotScale,effectiveScale:fitted.effectiveScale,limited:fitted.limited};emitMain('mascotSize',mascotSizeInfo);
+}
+function setMascotScale(value:number,commit:boolean,anchor:Point){
+ settings={...settings,mascotScale:sanitizeMascotScale(value)};applyMascotGeometry(anchor);
+ if(commit)saveSettingsNow();else scheduleMascotSizeSave();
+}
 function createWindows(){
  const root=app.getAppPath(),preload=path.join(__dirname,'preload.cjs');
  const common={preload,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false};
  mainWindow=new BrowserWindow({width:1080,height:740,minWidth:760,minHeight:560,show:false,title:'Muon',backgroundColor:'#f7f8fc',webPreferences:common});
  mainWindow.setMenuBarVisibility(false);mainWindow.loadFile(path.join(root,'dist','ui','index.html'));mainWindow.once('ready-to-show',()=>{mainWindow?.center();mainWindow?.show();});
  mainWindow.on('minimize',()=>{hideMain();});mainWindow.on('close',e=>{if(!quitting){e.preventDefault();hideMain();}});
- const displays=screen.getAllDisplays().map(x=>x.bounds),size={width:180,height:188};const pos=restorePosition(settings.mascotPosition,displays,size);
+ const preferred=mascotSize(settings.mascotScale),initial=settings.mascotPosition?{...settings.mascotPosition,...preferred}:null,match=displayForMascot(initial),fitted=fitMascotSize(settings.mascotScale,match.display.workArea),size={width:fitted.width,height:fitted.height};
+ const pos=restorePosition(match.intersects?settings.mascotPosition:null,[match.display.workArea],size);mascotSizeInfo={scale:settings.mascotScale,effectiveScale:fitted.effectiveScale,limited:fitted.limited};
  mascot=new BrowserWindow({...size,...pos,show:false,transparent:true,frame:false,resizable:false,hasShadow:false,alwaysOnTop:true,skipTaskbar:true,focusable:false,title:'Muon mascot',webPreferences:common});
- mascot.setAlwaysOnTop(true,'floating');mascot.loadFile(path.join(root,'dist','ui','mascot.html'));mascot.once('ready-to-show',()=>{mascot?.showInactive();emitMascot();});
- mascot.on('move',()=>{if(mascotSaveTimer)clearTimeout(mascotSaveTimer);mascotSaveTimer=setTimeout(()=>{if(!mascot||mascot.isDestroyed())return;const b=mascot.getBounds();settings={...settings,mascotPosition:{x:b.x,y:b.y}};saveSettings();},400);});
- const adjust=()=>{if(!mascot||mascot.isDestroyed())return;const b=mascot.getBounds();const p=restorePosition({x:b.x,y:b.y},screen.getAllDisplays().map(d=>d.bounds),size);mascot.setPosition(p.x,p.y);};
- screen.on('display-removed',adjust);screen.on('display-metrics-changed',adjust);
+ mascot.setAlwaysOnTop(true,'floating');mascot.loadFile(path.join(root,'dist','ui','mascot.html'));mascot.once('ready-to-show',()=>{mascotReady=true;applyMascotGeometry();if(settings.mascotVisible)mascot?.showInactive();emitMascot();});
+ mascot.on('move',()=>{if(mascotSaveTimer)clearTimeout(mascotSaveTimer);mascotSaveTimer=setTimeout(()=>{mascotSaveTimer=null;if(!mascot||mascot.isDestroyed())return;if(!mascotResize)applyMascotGeometry();else {const b=mascot.getBounds();settings={...settings,mascotPosition:{x:b.x,y:b.y}};}try{saveSettingsNow();}catch(error:any){emitMain('warning','Could not save mascot position: '+String(error?.message||error));}},400);});
+ const adjust=()=>{mascotResize=null;applyMascotGeometry();scheduleMascotSizeSave();};
+ screen.on('display-added',adjust);screen.on('display-removed',adjust);screen.on('display-metrics-changed',adjust);
  audioHost=new BrowserWindow({show:false,title:'Muon audio',webPreferences:common});audioHost.loadFile(path.join(root,'dist','ui','audio.html'));
  const icon=nativeImage.createFromPath(path.join(root,'dist','ui','muon-mascot.png')).resize({width:32,height:32});tray=new Tray(icon);tray.setToolTip('Muon');updateMenu();tray.on('double-click',()=>showMain());tray.on('click',()=>showMain());
 }
@@ -134,11 +169,11 @@ function registerIpc(){
  session.defaultSession.setPermissionRequestHandler((_wc,permission,callback)=>callback(permission==='media'||permission==='speaker-selection'));
  ipcMain.handle('agent:call',(_e,op,args)=>call(op,args));
  ipcMain.handle('agent:choose',async(_e,kind)=>{const r=await dialog.showOpenDialog(mainWindow!,{properties:kind==='folder'?['openDirectory']:['openFile']});return r.canceled?'':r.filePaths[0];});
- ipcMain.handle('muon:state',()=>({settings,phase,taskStatus,hasQuestion,workerReady,audioReady,captureActive,devices}));
+ ipcMain.handle('muon:state',()=>({settings,mascotSize:mascotSizeInfo,phase,taskStatus,hasQuestion,workerReady,audioReady,captureActive,devices}));
  ipcMain.handle('muon:settings',async(_e,patch:Partial<MuonSettings>)=>{
   const before=settings;const next=sanitizeSettings({...settings,...patch});
   if(next.startOnLogin!==before.startOnLogin){const options:any={openAtLogin:next.startOnLogin};if(!app.isPackaged){options.path=process.execPath;options.args=[app.getAppPath()];}app.setLoginItemSettings(options);const observed=app.getLoginItemSettings(options);if(observed.openAtLogin!==next.startOnLogin)throw new Error('Windows could not update startup behavior.');}
-  settings=next;saveSettings();fire('voiceConfigure',{pauseMs:settings.pauseMs,endPhrases:settings.endPhrases,voiceId:settings.voiceId});
+  const anchor=mascot&&!mascot.isDestroyed()?mascotAnchor():undefined;settings=next;if(next.mascotScale!==before.mascotScale){mascotResize=null;applyMascotGeometry(anchor);}if(next.mascotVisible!==before.mascotVisible){setMascotVisible(next.mascotVisible);}else saveSettingsNow();fire('voiceConfigure',{pauseMs:settings.pauseMs,endPhrases:settings.endPhrases,voiceId:settings.voiceId});
   emitAudio('settings',{settings});emitMain('settings',settings);emitMascot();updateMenu();
   if(before.activation!==settings.activation||before.microphoneId!==settings.microphoneId||before.wakeSensitivity!==settings.wakeSensitivity){paused=false;await pauseListening();paused=false;explicitlyStopping=false;if(settings.activation==='wake')await startWake();else state('idle');}
   return settings;
@@ -150,7 +185,20 @@ function registerIpc(){
  ipcMain.handle('muon:stop',()=>stopTask());
  ipcMain.handle('muon:open',(_e,view)=>showMain(view));
  ipcMain.handle('muon:menu',()=>{if(mascot)updateMenu().popup({window:mascot});});
- ipcMain.handle('muon:reset-position',()=>{if(!mascot)return;const p=restorePosition(null,screen.getAllDisplays().map(x=>x.bounds),{width:180,height:188});mascot.setPosition(p.x,p.y);settings={...settings,mascotPosition:p};saveSettings();});
+ ipcMain.handle('muon:reset-position',()=>{if(!mascot)return;mascotResize=null;applyMascotGeometry(undefined,true);saveSettingsNow();});
+ ipcMain.on('muon:mascot-size',(e,value)=>{
+  if(e.sender!==mainWindow?.webContents||!mascot||mascot.isDestroyed()||typeof value?.scale!=='number'||!Number.isFinite(value.scale))return;
+  if(mascotResize?.source!=='slider')mascotResize={source:'slider',anchor:mascotAnchor()};
+  const commit=value.commit===true;
+  try{setMascotScale(value.scale,commit,mascotResize.anchor);if(commit)mascotResize=null;}catch(error:any){mascotResize=null;emitMain('warning','Could not save mascot size: '+String(error?.message||error));}
+ });
+ ipcMain.on('muon:mascot-resize',(e,phase)=>{
+  if(e.sender!==mascot?.webContents||!mascot||mascot.isDestroyed())return;
+  if(phase==='start'){mascotResize={source:'handle',anchor:mascotAnchor(),start:screen.getCursorScreenPoint(),startScale:mascotSizeInfo.limited?mascotSizeInfo.effectiveScale:settings.mascotScale};return;}
+  if((phase!=='move'&&phase!=='end')||mascotResize?.source!=='handle')return;
+  const session=mascotResize,scale=resizeScaleFromDrag(session.startScale,session.start,screen.getCursorScreenPoint());
+  try{setMascotScale(scale,phase==='end',session.anchor);if(phase==='end')mascotResize=null;}catch(error:any){mascotResize=null;emitMain('warning','Could not save mascot size: '+String(error?.message||error));}
+ });
  ipcMain.on('muon:audio-ready',e=>{if(e.sender!==audioHost?.webContents)return;audioReady=true;fire('audioHostReady',{ready:true});emitAudio('settings',{settings});emitAudio('enumerate');emitMain('audioReady',true);if(workerReady&&settings.activation==='wake'&&!paused)startWake().catch(showError);});
  audioHost?.webContents.on('did-fail-load',(_e,code,description)=>{audioReady=false;captureActive=false;emitMain('warning',`Audio component failed to load (${code}): ${description}`);});
  audioHost?.webContents.on('render-process-gone',(_e,details)=>{audioReady=false;captureActive=false;emitMain('warning',`Audio component stopped (${details.reason}).`);});
@@ -171,4 +219,4 @@ function registerIpc(){
 }
 if(instanceLocked){app.on('second-instance',()=>showMain());app.whenReady().then(()=>{loadSettings();loadKey();createWindows();registerIpc();const ok=globalShortcut.register('CommandOrControl+Alt+Shift+S',()=>{stopTask().catch(showError);});if(!ok)mainWindow?.webContents.once('did-finish-load',()=>emitMain('warning','Global Stop shortcut unavailable.'));startWorker();});}
 app.on('window-all-closed',()=>{if(quitting)app.quit();});
-app.on('before-quit',()=>{quitting=true;clearTimers();globalShortcut.unregisterAll();if(worker?.connected)worker.send({id:randomUUID(),op:'shutdown'});});
+app.on('before-quit',()=>{quitting=true;clearTimers();globalShortcut.unregisterAll();if(mascotSaveTimer||mascotSizeSaveTimer||mascotResize){if(mascotSaveTimer)clearTimeout(mascotSaveTimer);mascotSaveTimer=null;if(mascot&&!mascot.isDestroyed()){const b=mascot.getBounds();settings={...settings,mascotPosition:{x:b.x,y:b.y}};}try{saveSettingsNow();}catch(error){console.error('Could not save mascot settings on exit:',error);}}if(worker?.connected)worker.send({id:randomUUID(),op:'shutdown'});});

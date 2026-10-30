@@ -1,0 +1,5 @@
+const status=document.getElementById('status'),label=document.getElementById('label');
+async function refresh(){try{const s=await chrome.runtime.sendMessage({type:'popup-status'});if(document.activeElement!==label)label.value=s.label||label.value;status.textContent=!s.connected?'Open Muon and set up the browser bridge first.'+(s.error?' '+s.error:''):s.paired?'Paired and ready.':'Muon is connected. Name and pair this profile.';}catch{status.textContent='The browser bridge is unavailable.';}}
+document.getElementById('pair').addEventListener('click',async()=>{const name=label.value.trim();if(!name){status.textContent='Enter a profile name.';return;}try{const result=await chrome.runtime.sendMessage({type:'popup-pair',label:name});status.textContent=result.ok?'Profile paired. You can select it in Muon settings.':result.error;}catch{status.textContent='Could not pair. Open Muon and try again.';}});
+document.getElementById('stop').addEventListener('click',async()=>{await chrome.runtime.sendMessage({type:'popup-stop'});status.textContent='Muon stopped. Your browser stays open.';});
+refresh();setInterval(refresh,1000);

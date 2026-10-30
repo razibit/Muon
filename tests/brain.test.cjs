@@ -105,6 +105,32 @@ test('a fresh observation verifies a dispatched effect',async t=>{
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{read:()=>({ok:true}),write:()=>({verified:false})});await brain.submit('change');await brain.wait();assert.equal(brain.current.status,'completed');
 });
 
+test('browser text verification must select the text field of the page observation',async t=>{
+ const nodes=[{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'Read result',tool:'browser.observe',args:{},output:'page',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.page',op:'contains',value:'background check'},message:'Expected result missing',next:'done'},ret()];
+ assert.throws(()=>procedure(nodes),/locals\.page\.text/);
+ const valid=nodes.map(n=>n.id==='check'?{...n,condition:{...n.condition,ref:'locals.page.text'}}:n),p=procedure(valid);
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{'browser.act':()=>({verified:false}),'browser.observe':()=>({text:'Result: background check'})});
+ await brain.submit('check page text');await brain.wait();assert.equal(brain.current.status,'completed');
+});
+
+test('a failed browser verification cannot be replaced by a generated success',async t=>{
+ const p=procedure([{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'Read result',tool:'browser.observe',args:{},output:'page',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.page.text',op:'contains',value:'background check'},message:'Expected result missing',next:'done'},ret()]);
+ let plans=0;const {brain}=await runtime(t,{plan:async()=>{plans++;return {procedure:p,inputs:{}};}},{'browser.act':()=>({verified:false}),'browser.observe':()=>({text:'Waiting'})});
+ await brain.submit('check browser result');await brain.wait();assert.equal(brain.current.status,'blocked');assert.match(brain.current.error,/Expected result missing/);assert.equal(brain.current.result,null);assert.equal(plans,1);
+});
+
+test('model interpretation alone cannot verify an unverified browser action',async t=>{
+ const p=procedure([{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'Read result',tool:'browser.observe',args:{},output:'page',next:'interpret'},{id:'interpret',kind:'reason',label:'Interpret',instruction:'Extract result',context:{page:{$ref:'locals.page'}},output:'result',outputType:'string',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.result',op:'equals',value:'background check'},message:'Expected result missing',next:'done'},ret()]);
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}}),reason:async()=> 'background check'},{'browser.act':()=>({verified:false}),'browser.observe':()=>({text:'Waiting'})});
+ await brain.submit('check browser interpretation');await brain.wait();assert.equal(brain.current.status,'blocked');assert.match(brain.current.error,/directly against a fresh page or tab observation/);assert.equal(brain.current.result,null);
+});
+
+test('a tab listing alone cannot verify a page action',async t=>{
+ const p=procedure([{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'List tabs',tool:'browser.tabs',args:{},output:'tabs',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.tabs.open',op:'truthy'},message:'Expected result missing',next:'done'},ret()]);
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{'browser.act':()=>({verified:false}),'browser.tabs':()=>({open:true})});
+ await brain.submit('check page action');await brain.wait();assert.equal(brain.current.status,'blocked');assert.match(brain.current.error,/current page/);assert.equal(brain.current.result,null);
+});
+
 test('answering a paused question refreshes dependent observations without replaying writes',async t=>{
  const p=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{},output:'state',next:'ask'},{id:'ask',kind:'ask',label:'Clarify',question:'Which value?',output:'answer',outputType:'string',next:'write'},{id:'write',kind:'action',label:'Use current value',tool:'write',args:{value:{$ref:'locals.state.value'}},output:'effect',next:'done'},ret()]);
  let value=1,writes=[];const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{read:()=>({value}),write:a=>{writes.push(a.value);return {verified:true};}});await brain.submit('read then clarify');await brain.wait();const question=brain.current.question;value=2;await brain.pause(question.taskId);await brain.resume(question.taskId);await brain.answer(question.taskId,question.id,'Proceed');await brain.wait();assert.equal(brain.current.status,'completed');assert.deepEqual(writes,[2]);

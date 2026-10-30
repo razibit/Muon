@@ -72,6 +72,11 @@ export function validateGraph(raw:unknown,lookup?:(id:string,version:number)=>Pr
   if(n.kind!=='return'&&!n.next)throw new Error(`Node ${n.id} needs a next node`);
   if(n.kind==='return'&&n.next)throw new Error('Return cannot have a next node');
   if(n.kind==='call'&&lookup){const callee=lookup(n.procedureId,n.version);if(!callee)throw new Error(`Unknown procedure ${n.procedureId}@${n.version}`);if(callee.id===p.id)throw new Error('Recursive procedure calls are not supported');if(n.entry&&![callee.entry,...callee.entryPoints].includes(n.entry))throw new Error('Invalid subprocedure entry');for(const input of callee.inputs)if(!Object.hasOwn(n.args,input.name))throw new Error(`Missing call input ${input.name}`);}
+  if(n.kind==='verify'&&n.condition.op==='contains'){
+   const direct=n.condition.ref.match(/^locals\.([A-Za-z][A-Za-z0-9_-]*)$/);
+   const producers=direct?p.nodes.filter(node=>node.kind==='observe'&&node.output===direct[1]):[];
+   if(producers.length===1&&producers[0].kind==='observe'&&producers[0].tool==='browser.observe')throw new Error(`browser.observe returns an object; verify its visible text with ${n.condition.ref}.text`);
+  }
  }
  const reachesExit=new Set(p.nodes.filter(n=>n.kind==='return').map(n=>n.id));let changed=true;
  while(changed){changed=false;for(const n of p.nodes)if(!reachesExit.has(n.id)&&[n.next,...(n.kind==='branch'?[n.otherwise]:[])].some(e=>e&&reachesExit.has(e))){reachesExit.add(n.id);changed=true;}}

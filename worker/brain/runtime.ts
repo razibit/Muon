@@ -116,6 +116,10 @@ export class Runtime {
      if(!node.condition.ref.startsWith('locals.'))throw new Error('Verify must use an observed result');
      const observed=this.observedStep(frame,{$ref:node.condition.ref}),outstanding=task.context.unverified||[];
      if(outstanding.length&&(observed===undefined||outstanding.some((effect:any)=>typeof effect==='string'||effect.step>observed)))throw new Error('Verification needs an independent observation taken after the dispatched effects');
+     const proof=frame.evidence[node.condition.ref.split('.')[1]];
+     if(outstanding.some((effect:any)=>typeof effect==='object'&&effect.tool?.startsWith('browser.'))&&proof?.kind!=='observe')throw new Error('Verify browser effects directly against a fresh page or tab observation, not a model interpretation.');
+     const source=frame.procedure.nodes.find(n=>n.id===proof?.nodeId);
+     if(outstanding.some((effect:any)=>typeof effect==='object'&&['browser.act','browser.run'].includes(effect.tool))&&(source?.kind!=='observe'||source.tool!=='browser.observe'))throw new Error('Verify page actions against the current page, not just its tab.');
      if(!testPredicate(node.condition,scope))throw new Error(node.message||'Expected effect was not verified');task.context.unverified=[];frame.nodeId=node.next!;
     }
     else if(node.kind==='return'){
@@ -133,7 +137,7 @@ export class Runtime {
      const value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:scope,userAnswers:task.context.userAnswers||{}},node.kind==='observe');this.check(signal);
      frame.locals[node.output]=value;task.pendingAction=null;frame.nodeId=node.next!;
      frame.evidence[node.output]={nodeId:node.id,kind:node.kind,...(node.kind==='observe'?{observedStep:task.steps}:{})};
-     if(node.kind==='action'&&value?.verified!==true)task.context.unverified=[...(task.context.unverified||[]),{nodeId:node.id,frameId:frame.id,step:task.steps}];
+     if(node.kind==='action'&&value?.verified!==true)task.context.unverified=[...(task.context.unverified||[]),{nodeId:node.id,frameId:frame.id,step:task.steps,tool:node.tool}];
     }
     await this.save('node.completed',{nodeId:node.id});
    }catch(e:any){
@@ -141,6 +145,10 @@ export class Runtime {
     task.error=String(e.message||e);if(e.notDispatched)task.pendingAction=null;
     // An uncertain write must be inspected before planning a replacement; never blindly repeat it.
     if(task.pendingAction){task.status='blocked';await this.save('action.uncertain',task.pendingAction);this.emit('reply',`${task.error}. The action may have occurred. Resume to inspect and repair.`);return;}
+    // Replacing a failed predicate with a generated subprocedure can silently
+    // discard the original condition. Keep it in place for an explicit resume
+    // after the user or environment has resolved the failed verification.
+    if(node.kind==='verify'){task.status='blocked';await this.save('verification.failed',{nodeId:node.id,error:task.error});this.emit('reply',`Could not verify the requested result: ${task.error}`);return;}
     if(task.repairs>=3)throw e;task.repairs++;await this.expand(frame,node,`Repair this failed node: ${task.error}. Preserve its required output and continuation.`,signal);await this.save('plan.repaired',{nodeId:node.id});
    }
   }
