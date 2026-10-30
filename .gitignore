@@ -3,6 +3,8 @@ dist/
 .env
 *.db
 *.db-*
+*.sqlite
+*.sqlite-*
 user-data/
 __pycache__/
 *.pyc

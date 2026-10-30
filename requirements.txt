@@ -1,3 +1,4 @@
 pywinauto==0.6.9
 pywin32>=306,<312
 vosk==0.3.45
+Pillow>=11.3,<13

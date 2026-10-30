@@ -1,0 +1,10 @@
+{
+  "scope": "One local CPU encoder, 3 genuinely embedded procedures; 10000 additional synthetic catalog entries have no vectors. Lookup timings exclude planning and tool execution.",
+  "model": "Xenova/all-MiniLM-L6-v2@751bff37182d3f1213fa05d7196b954e230abad9:q8:384",
+  "encoderColdMs": 1389,
+  "semanticQueryMs": 9,
+  "catalogSize": 10003,
+  "samples": 30,
+  "ftsP95Ms": 0.67,
+  "graphLoadP95Ms": 0.47
+}

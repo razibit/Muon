@@ -1,0 +1,33 @@
+{
+  "scope": "Local browser + native filesystem fixtures, deterministic planner, not real Classroom",
+  "records": [
+    {
+      "case": "cold learn",
+      "milliseconds": 1311,
+      "plans": 2,
+      "reasonCalls": 1,
+      "planRevision": 2
+    },
+    {
+      "case": "changed folder/input",
+      "milliseconds": 1287,
+      "plans": 3,
+      "reasonCalls": 2,
+      "planRevision": 1
+    },
+    {
+      "case": "changed browser control repair",
+      "milliseconds": 2387,
+      "plans": 4,
+      "reasonCalls": 3,
+      "planRevision": 2
+    },
+    {
+      "case": "reuse repaired path",
+      "milliseconds": 2373,
+      "plans": 4,
+      "reasonCalls": 4,
+      "planRevision": 1
+    }
+  ]
+}
