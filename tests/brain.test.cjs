@@ -7,7 +7,7 @@ const {randomUUID}=require('node:crypto');
 const {Store}=require('../dist/worker/brain/store.cjs');
 const {Runtime}=require('../dist/worker/brain/runtime.cjs');
 const {Tools}=require('../dist/worker/brain/tools.cjs');
-const {validateGraph,validateBindings,bind,testPredicate}=require('../dist/worker/brain/graph.cjs');
+const {validateGraph,validateBindings,bind,testPredicate,parseAnswer,accepts}=require('../dist/worker/brain/graph.cjs');
 const port=(name,type='string')=>({name,type,description:name});
 const ret=(values={},summary='Verified result')=>({id:'done',kind:'return',label:'Done',values,summary});
 const procedure=(nodes,extra={})=>validateGraph({id:randomUUID(),version:1,title:'Fixture procedure',description:'A controlled fixture',inputs:[],outputs:[],entry:nodes[0].id,nodes,origin:'fixture',...extra});
@@ -26,6 +26,16 @@ test('graphs reject dangling edges, unbounded exits, duplicate identities, wrong
  assert.throws(()=>bind({$ref:'locals.__proto__'},{locals:{}}),/Unbound/);
  assert.equal(testPredicate({ref:'locals.missing',op:'exists'},{locals:{}}),false);
  assert.deepEqual(bind({nested:[{$ref:'inputs.x'}]},{inputs:{x:9}}),{nested:[9]});
+});
+test('typed answers parse natural replies and reject bad input without raw JSON errors',()=>{
+ assert.equal(parseAnswer('string','Yes'),'Yes');assert.equal(parseAnswer('any','C:\\Users\\me\\folder'),'C:\\Users\\me\\folder');
+ assert.equal(parseAnswer('boolean','Yes'),true);assert.equal(parseAnswer('boolean','No'),false);assert.equal(parseAnswer('boolean','true'),true);assert.equal(parseAnswer('boolean','false'),false);
+ assert.equal(parseAnswer('number','42'),42);assert.equal(parseAnswer('number','-3.5'),-3.5);
+ assert.deepEqual(parseAnswer('object','{"a":1}'),{a:1});assert.deepEqual(parseAnswer('array','[1, 2]'),[1,2]);
+ for(const type of ['boolean','number','object','array'])for(const raw of ['maybe',''])assert.throws(()=>parseAnswer(type,raw),e=>!/Unexpected token|not valid JSON/.test(e.message),`${type} answer ${JSON.stringify(raw)} must fail with guidance, not a JSON syntax error`);
+ for(const type of ['number','object','array'])assert.throws(()=>parseAnswer(type,'Yes'),e=>!/Unexpected token|not valid JSON/.test(e.message));
+ assert.throws(()=>parseAnswer('boolean','maybe'),/Yes or No/);assert.throws(()=>parseAnswer('number','abc'),/number/);assert.throws(()=>parseAnswer('array','{"a":1}'),/array/);
+ for(const [type,raw] of [['string','x'],['boolean','Yes'],['number','7'],['object','{}'],['array','[]'],['any','x']])assert.ok(accepts(type,parseAnswer(type,raw)),`${type} answer must satisfy the runtime type check`);
 });
 test('SQLite commits graph revisions and evidence atomically and preserves prior versions',async t=>{
  const {store}=await storage(t),p=procedure([ret()]);await store.call('saveProcedure',{procedure:p,taskId:'test',evidence:['verified fixture']});

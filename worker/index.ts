@@ -9,7 +9,7 @@ import {Retriever} from './brain/retrieval';
 import {MetaPlanner,metaTransport,Planner} from './brain/model';
 import {Runtime} from './brain/runtime';
 import {Tools} from './brain/tools';
-import {validateGraph} from './brain/graph';
+import {validateGraph,parseAnswer} from './brain/graph';
 import {killTree} from './brain/process';
 const root=process.env.AGENT_ROOT||process.cwd(),dataDir=process.env.AGENT_DATA||path.join(root,'user-data');
 fs.mkdirSync(dataDir,{recursive:true});
@@ -114,7 +114,7 @@ function startVoice(){
 
 async function chat(text:string,responseEpoch?:number){
  const startGeneration=generation;
- if(brain.current?.status==='waiting'&&brain.current.question){const q=brain.current.question;await brain.answer(q.taskId,q.id,q.outputType==='string'?text:JSON.parse(text));}
+ if(brain.current?.status==='waiting'&&brain.current.question){const q=brain.current.question;await brain.answer(q.taskId,q.id,parseAnswer(q.outputType,text));}
  else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';await brain.submit(text,{browser});}
  await brain.wait();const task=brain.current;const reply=task?.result?.summary||task?.question?.question||task?.error||'Task started.';
  if(responseEpoch!==undefined&&responseEpoch===voiceEpoch)await say(reply,responseEpoch);return reply;

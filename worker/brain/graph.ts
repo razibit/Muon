@@ -23,6 +23,25 @@ export type GraphNode=Procedure['nodes'][number];
 export type Predicate=z.infer<typeof predicateSchema>;
 
 export function accepts(type:ValueType,value:unknown){return type==='any'||(type==='array'?Array.isArray(value):type==='object'?value!==null&&typeof value==='object'&&!Array.isArray(value):typeof value===type);}
+export function parseAnswer(type:ValueType,raw:string):unknown{
+ if(type==='string'||type==='any')return raw;
+ const text=raw.trim();
+ if(type==='boolean'){
+  const word=(text.toLowerCase().split(/\s+/)[0]||'').replace(/[^a-z0-9]/g,'');
+  if(['true','yes','yeah','yep','y','1'].includes(word))return true;
+  if(['false','no','nope','n','0'].includes(word))return false;
+  throw new Error('Answer Yes or No.');
+ }
+ if(type==='number'){
+  const value=Number(text);
+  if(!text||!Number.isFinite(value))throw new Error('Enter a number.');
+  return value;
+ }
+ let value:unknown;
+ try{value=JSON.parse(text);}catch{throw new Error(type==='array'?'Enter a JSON array, e.g. [1, 2].':'Enter a JSON object, e.g. {"key":"value"}.');}
+ if(!accepts(type,value))throw new Error(type==='array'?'Answer must be a JSON array.':'Answer must be a JSON object.');
+ return value;
+}
 export function validateBindings(ports:Procedure['inputs'],values:Record<string,unknown>){
  for(const port of ports)if(!Object.hasOwn(values,port.name)||!accepts(port.type,values[port.name]))throw new Error(`Missing or invalid ${port.type} binding: ${port.name}`);
 }
