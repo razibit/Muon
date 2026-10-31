@@ -6,6 +6,7 @@ export const EMBEDDING_MODEL='Xenova/all-MiniLM-L6-v2@751bff37182d3f1213fa05d719
 export class Retriever {
  private worker:Worker|null=null;private sequence=0;private epoch=0;private pending=new Map<number,{resolve:(x:number[])=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();private queue=Promise.resolve<any>(null);
  private vectors:Map<string,number[]>|null=null;
+ private indexingEpoch=0;
  constructor(private store:Store,private cache:string,private disabled=false,private warning:(m:string)=>void=()=>{}){}
  embed(text:string):Promise<number[]>{
   const epoch=this.epoch;const work=this.queue.then(()=>{if(epoch!==this.epoch)throw new Error('Encoder stopped');return this.encode(text);});this.queue=work.catch(()=>null);return work;
@@ -15,7 +16,13 @@ export class Retriever {
   if(!this.worker){this.worker=new Worker(path.join(__dirname,path.basename(__dirname)==='brain'?'../embedding-worker.cjs':'embedding-worker.cjs'),{workerData:{cache:this.cache,revision:EMBEDDING_MODEL.split('@')[1].split(':')[0]}});this.worker.on('message',m=>{const p=this.pending.get(m.id);if(p){clearTimeout(p.timer);this.pending.delete(m.id);m.error?p.reject(new Error(m.error)):p.resolve(m.vector);}});this.worker.on('error',e=>{for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(e);}this.pending.clear();this.worker=null;});}
   return new Promise((resolve,reject)=>{const id=++this.sequence,timer=setTimeout(()=>{this.pending.delete(id);reject(new Error('Embedding model timed out'));},120000);this.pending.set(id,{resolve,reject,timer});this.worker!.postMessage({id,text});});
  }
- async index(p:Procedure){if(this.disabled)return;try{const vector=await this.embed(p.title+' '+p.description);const key=`${p.id}@${p.version}`;await this.store.call('vector',{key,model:EMBEDDING_MODEL,vector});this.vectors?.set(key,vector);}catch(e:any){this.warning('Semantic index unavailable; using indexed labels. '+e.message);}}
+ async index(p:Procedure,active:()=>boolean=()=>true){if(this.disabled)return;try{const vector=await this.embed(p.title+' '+p.description);if(!active())return;const key=`${p.id}@${p.version}`;await this.store.call('vector',{key,model:EMBEDDING_MODEL,vector});this.vectors?.set(key,vector);}catch(e:any){if(active())this.warning('Semantic index unavailable; using indexed labels. '+e.message);}}
+ warm(){if(!this.disabled)void this.embed('warm').catch(()=>{});}
+ startIndexing(signal:AbortSignal,taskId:string){
+  if(this.disabled)return;const epoch=++this.indexingEpoch,active=()=>epoch===this.indexingEpoch&&!signal.aborted;
+  void (async()=>{const keys=await this.store.call<string[]>('pendingVectors');for(const key of keys){if(!active())break;const split=key.lastIndexOf('@');const p=await this.store.call<Procedure|null>('procedure',{id:key.slice(0,split),version:Number(key.slice(split+1))});if(!p||!active())continue;const start=Date.now();await this.index(p,active);if(active())await this.store.call('event',{taskId,kind:'index.timing',data:{latencyMs:Date.now()-start}});}})().catch(()=>{});
+ }
+ stopIndexing(){this.indexingEpoch++;}
  async search(query:string):Promise<Procedure[]>{
   const [procedures,lexical]=await Promise.all([this.store.call<Pick<Procedure,'id'|'version'|'status'>[]>('catalog'),this.store.call<string[]>('search',{query})]);
   if(!procedures.length)return [];
@@ -24,5 +31,5 @@ export class Retriever {
   const keys=procedures.filter(p=>p.status!=='stale'&&scores.has(`${p.id}@${p.version}`)).sort((a,b)=>(scores.get(`${b.id}@${b.version}`)||0)-(scores.get(`${a.id}@${a.version}`)||0)||b.version-a.version).slice(0,8).map(p=>`${p.id}@${p.version}`);
   return this.store.call<Procedure[]>('candidates',{keys});
  }
- async close(){this.epoch++;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new Error('Encoder stopped'));}this.pending.clear();const worker=this.worker;this.worker=null;this.queue=Promise.resolve(null);await worker?.terminate();}
+ async close(){this.stopIndexing();this.epoch++;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new Error('Encoder stopped'));}this.pending.clear();const worker=this.worker;this.worker=null;this.queue=Promise.resolve(null);await worker?.terminate();}
 }

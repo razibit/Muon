@@ -1,3 +1,4 @@
+import {synthesizeTts,TtsProvider} from './tts';
 import {spawn,ChildProcessWithoutNullStreams} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +10,10 @@ import {Retriever} from './brain/retrieval';
 import {MetaPlanner,metaTransport,Planner} from './brain/model';
 import {Runtime} from './brain/runtime';
 import {Tools} from './brain/tools';
-import {validateGraph,parseAnswer} from './brain/graph';
+import {installBrowserHost} from './brain/browser-bridge';
+import {validateGraph,parseQuestionAnswer} from './brain/graph';
+import type {Question} from './brain/graph';
+import {spokenQuestion,spokenResult,splitSpeech} from './speech';
 import {killTree} from './brain/process';
 const root=process.env.AGENT_ROOT||process.cwd(),dataDir=process.env.AGENT_DATA||path.join(root,'user-data');
 fs.mkdirSync(dataDir,{recursive:true});
@@ -18,11 +22,16 @@ const emit=(event:string,data:any)=>process.send?.({event,data});
 let store:Store,brain:Runtime,tools:Tools;
 let native:ChildProcessWithoutNullStreams|null=null,nativeBuffer='',takeover:(()=>void)|null=null;
 const nativePending=new Map<string,{resolve:(x:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
-let voice:WebSocket|null=null,speaking=false,voiceRequested=false,voiceEpoch=0;
+let voice:WebSocket|null=null,speaking=false,voiceProcessing=false,voiceRequested=false,voiceEpoch=0;
 let wakeProcess:ChildProcessWithoutNullStreams|null=null,audioHostReady=false;
+let selectedProvider:TtsProvider|null=null;
 let turnTimer:NodeJS.Timeout|null=null,turnText='',voicePauseMs=900,endPhrases=['go ahead','go','yeah','do something'],selectedVoice='';
 const voiceCompletedTurns=new Set<string>();
 const playbackPending=new Map<string,{resolve:()=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
+type SpeechJob={text:string;questionId?:string;provider?:TtsProvider;cancelled:boolean;controller:AbortController;resolve:()=>void;reject:(error:Error)=>void};
+const speechQueue:SpeechJob[]=[];
+let activeSpeech:SpeechJob|null=null,speechDraining=false,suppressQuestionReply:string|null=null;
+const spokenQuestions=new Set<string>(),speechIdleWaiters=new Set<()=>void>(),audioReadyWaiters=new Set<()=>void>();
 let generation=0;
 function nativeEnvironment(){const env:Record<string,string>={PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'};for(const key of ['PATH','SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)'])if(process.env[key])env[key]=process.env[key]!;return env;}
 function record(kind:string,content:any){void store?.call('event',{kind,data:content}).catch(()=>{});}
@@ -80,31 +89,91 @@ async function commandRun(command:string,directory:string){
  const job=async()=>{const child=await spawnShell();return new Promise((resolve,reject)=>{const id=randomUUID();const timer=setTimeout(()=>{shellPending.delete(id);child.kill();reject(new Error('Command timed out; worker restarted.'));},20000);shellPending.set(id,{resolve,reject,timer});try{child.stdin.write(JSON.stringify({id,command,directory})+'\n',error=>{if(error){const pending=shellPending.get(id);if(pending){clearTimeout(pending.timer);shellPending.delete(id);pending.reject(new Error('Command worker stopped unexpectedly.'));}}});}catch(error:any){clearTimeout(timer);shellPending.delete(id);reject(new Error(error?.message||'Command worker stopped unexpectedly.'));}});};
  const result=shellQueue.then(job,job);shellQueue=result.catch(()=>null);return result;
 }
-async function say(text:string,expectedEpoch=voiceEpoch){
- if(expectedEpoch!==voiceEpoch)return;
- speaking=true;emit('voiceSpeaking',true);const epoch=expectedEpoch;
+async function playWav(wav:string){
+ const id=randomUUID();await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>{playbackPending.delete(id);reject(new Error('Audio playback timed out'));},60000);playbackPending.set(id,{resolve,reject,timer});emit('voicePlayback',{id,wav});});
+}
+function waitForAudio(signal:AbortSignal):Promise<void>{
+ if(audioHostReady)return Promise.resolve();
+ return new Promise((resolve,reject)=>{
+  const finish=(error?:Error)=>{clearTimeout(timer);audioReadyWaiters.delete(ready);signal.removeEventListener('abort',abort);error?reject(error):resolve();};
+  const ready=()=>finish(),abort=()=>finish(new Error('Speech cancelled.'));
+  const timer=setTimeout(()=>finish(new Error('Audio output is not ready.')),15000);
+  audioReadyWaiters.add(ready);signal.addEventListener('abort',abort,{once:true});if(signal.aborted)abort();else if(audioHostReady)ready();
+ });
+}
+function cancelSpeechJob(job:SpeechJob){
+ if(job.cancelled)return;job.cancelled=true;job.controller.abort();
+ if(job.questionId)spokenQuestions.delete(job.questionId);
+ if(activeSpeech===job){emit('voiceCancelPlayback',true);for(const p of playbackPending.values()){clearTimeout(p.timer);p.reject(new Error('Playback cancelled'));}playbackPending.clear();}
+}
+function cancelQuestionSpeech(questionId?:string){
+ if(activeSpeech?.questionId&&(!questionId||activeSpeech.questionId===questionId))cancelSpeechJob(activeSpeech);
+ for(const job of speechQueue)if(job.questionId&&(!questionId||job.questionId===questionId))cancelSpeechJob(job);
+}
+function cancelAllSpeech(){if(activeSpeech)cancelSpeechJob(activeSpeech);for(const job of speechQueue)cancelSpeechJob(job);}
+async function speakJob(job:SpeechJob){
+ await waitForAudio(job.controller.signal);if(job.cancelled)return;
+ const provider=job.provider||selectedProvider,voiceId=selectedVoice;
+ speaking=true;emit('voiceSpeaking',true);
  try{
-  if(!audioHostReady){await nativeCall('speak',{text},60000);return;}
-  const audio=await nativeCall('synthesize',{text,voiceId:selectedVoice},60000);if(epoch!==voiceEpoch)return;
-  const id=randomUUID();await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>{playbackPending.delete(id);reject(new Error('Audio playback timed out'));},60000);playbackPending.set(id,{resolve,reject,timer});emit('voicePlayback',{id,wav:audio.wav});});
- }finally{if(epoch===voiceEpoch){speaking=false;emit('voiceSpeaking',false);}}
+  for(const text of splitSpeech(job.text)){
+   if(job.cancelled)return;if(!text.trim())continue;
+   let wav:string;
+   if(provider){const timer=setTimeout(()=>job.controller.abort(),240000);try{wav=await synthesizeTts(provider,text,job.controller.signal);}finally{clearTimeout(timer);}}
+   else {if(voiceId.startsWith('tts:'))throw new Error('Selected TTS provider is unavailable.');wav=(await nativeCall('synthesize',{text,voiceId},60000)).wav;}
+   if(job.cancelled)return;await playWav(wav);
+  }
+ }finally{speaking=voiceProcessing;emit('voiceSpeaking',false);}
+}
+async function drainSpeech(){
+ if(speechDraining)return;speechDraining=true;
+ try{while(speechQueue.length){const job=speechQueue.shift()!;activeSpeech=job;try{if(!job.cancelled)await speakJob(job);job.resolve();}catch(error:any){if(job.cancelled)job.resolve();else job.reject(error instanceof Error?error:new Error(String(error)));}finally{activeSpeech=null;}}}
+ finally{speechDraining=false;for(const resolve of speechIdleWaiters)resolve();speechIdleWaiters.clear();}
+}
+function queueSpeech(text:string,options:{questionId?:string;provider?:TtsProvider}={}):Promise<void>{
+ if(!text.trim())return Promise.resolve();
+ return new Promise((resolve,reject)=>{speechQueue.push({text,...options,cancelled:false,controller:new AbortController(),resolve,reject});void drainSpeech();});
+}
+function speechIdle():Promise<void>{if(!speechDraining&&!speechQueue.length)return Promise.resolve();return new Promise(resolve=>speechIdleWaiters.add(resolve));}
+function announce(text:string,questionId?:string){void queueSpeech(text,{questionId}).catch(error=>emit('warning',`Speech output failed: ${error.message}`));}
+function runtimeEvent(event:string,data:any){
+ emit(event,data);
+ if(event==='question'){
+  if(!data){cancelQuestionSpeech();suppressQuestionReply=null;return;}
+  const question=data as Question;cancelQuestionSpeechExcept(question.id);suppressQuestionReply=question.question;
+  queueMicrotask(()=>{if(suppressQuestionReply===question.question)suppressQuestionReply=null;});
+  if(!spokenQuestions.has(question.id)){spokenQuestions.add(question.id);announce(spokenQuestion(question),question.id);}
+ }else if(event==='reply'){
+  if(suppressQuestionReply!==null&&String(data)===suppressQuestionReply){suppressQuestionReply=null;return;}
+  suppressQuestionReply=null;const task=brain?.current;const message=String(data||'');
+  announce(task?.status==='completed'&&task.result?spokenResult(message,task.result.values):message);
+ }
+}
+function cancelQuestionSpeechExcept(questionId:string){
+ if(activeSpeech?.questionId&&activeSpeech.questionId!==questionId)cancelSpeechJob(activeSpeech);
+ for(const job of speechQueue)if(job.questionId&&job.questionId!==questionId)cancelSpeechJob(job);
 }
 function startVoice(){
  if(voice)throw new Error('Voice is already active.');if(brain?.isRunning)throw new Error('Muon is still finishing the previous task. Wait for it to finish or stop it before starting another voice request.');if(!process.env.MODEL_API_KEY)throw new Error('Meta API key not configured.');
+ cancelAllSpeech();
  speaking=false;emit('voiceSpeaking',false);
  const endpoint=process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_VOICE_URL?process.env.AGENT_TEST_VOICE_URL:'wss://api.meta.ai/v1/asr/realtime';
- const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;
+ const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;let turnQuestion:{taskId:string;id:string}|null|undefined;let speechEndAt=0,transcriptAt=0;
+ const captureQuestion=()=>{const q=brain.current?.status==='waiting'?brain.current.question:null;return q?{taskId:q.taskId,id:q.id}:null;};
+ const sessionQuestion=captureQuestion();
  const commit=()=>{if(turnTimer)clearTimeout(turnTimer);turnTimer=null;const text=turnText.trim();turnText='';if(!text||!voiceRequested||epoch!==voiceEpoch||speaking)return;completed.clear();activeTurns.clear();turnOrder.clear();
-  speaking=true;emit('voiceProcessing',true);emit('utterance',text);
-  dispatchTracked('chat',{text,responseEpoch:epoch}).catch(err=>{if(epoch===voiceEpoch)emit('warning',err.message);}).finally(()=>{if(epoch!==voiceEpoch)return;speaking=false;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
+   const questionAtStart=turnQuestion===undefined?captureQuestion():turnQuestion;turnQuestion=undefined;voiceProcessing=true;speaking=true;emit('voiceProcessing',true);emit('utterance',text);
+   const voiceTiming={speechEndAt,transcriptAt,commitAt:Date.now()};speechEndAt=0;transcriptAt=0;
+   dispatchTracked('chat',{text,responseEpoch:epoch,questionAtStart,voiceTiming}).catch(err=>{if(epoch!==voiceEpoch)return;const q=brain.current?.status==='waiting'?brain.current.question:null;if(questionAtStart&&q?.id===questionAtStart.id&&q.taskId===questionAtStart.taskId){emit('questionError',{taskId:q.taskId,questionId:q.id,message:err.message});announce(err.message,q.id);}else{emit('warning',err.message);announce(err.message);}}).finally(async()=>{if(epoch!==voiceEpoch)return;await speechIdle();if(epoch!==voiceEpoch)return;voiceProcessing=false;speaking=!!activeSpeech;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
  };
  ws.on('open',()=>{ws.send(JSON.stringify({authorization:{accessToken:`Bearer ${process.env.MODEL_API_KEY}`},audioEncoding:'PCM_24KHZ',model:'muse-voice-transcribe-1.0',mode:'ENDPOINTING'}));});
  ws.on('message',data=>{try{if(epoch!==voiceEpoch)return;const e=JSON.parse(data.toString());
   if(e.sessionId)emit('voice','listening');
-  if(e.type==='speechStart'){const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
-  if(e.type==='speechEnd'){activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
+  if(e.type==='speechStart'){speechEndAt=0;transcriptAt=0;if(turnQuestion===undefined)turnQuestion=captureQuestion();const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
+  if(e.type==='speechEnd'){speechEndAt=Date.now();activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
   if(e.type==='transcript')emit('transcript',{text:e.transcript,final:e.final});
-  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
+  if(e.type==='speechComplete'&&e.transcript&&speaking&&turnQuestion){const current=captureQuestion();if((turnQuestion.id||null)!==(current?.id||null)||(turnQuestion.taskId||null)!==(current?.taskId||null)){clearVoiceTurn();turnQuestion=undefined;activeTurns.clear();completed.clear();emit('warning','The question changed while you were speaking. Please answer the current question.');return;}}
+  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){transcriptAt=Date.now();if(turnQuestion===undefined)turnQuestion=sessionQuestion;const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
   if(e.type==='error')emit('warning',`Voice service error: ${String(e.message||'unknown')}`);
  }catch{}});
  ws.on('error',()=>{if(epoch===voiceEpoch)emit('warning','Voice connection failed.');});
@@ -112,17 +181,19 @@ function startVoice(){
 }
 
 
-async function chat(text:string,responseEpoch?:number){
+async function chat(text:string,responseEpoch?:number,questionAtStart?:{taskId:string;id:string}|null,voiceTiming?:{speechEndAt:number;transcriptAt:number;commitAt:number}){
  const startGeneration=generation;
- if(brain.current?.status==='waiting'&&brain.current.question){const q=brain.current.question;await brain.answer(q.taskId,q.id,parseAnswer(q.outputType,text));}
- else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';await brain.submit(text,{browser});}
+ const current=brain.current?.status==='waiting'?brain.current.question:null;
+ if(responseEpoch!==undefined&&questionAtStart!==undefined&&((questionAtStart?.id||null)!==(current?.id||null)||(questionAtStart?.taskId||null)!==(current?.taskId||null)))throw new Error('The question changed while you were speaking. Please answer the current question.');
+ if(current){const q=current;await brain.answer(q.taskId,q.id,parseQuestionAnswer(q,text));}
+ else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';const task=await brain.submit(text,{browser});if(voiceTiming){const {speechEndAt,transcriptAt,commitAt}=voiceTiming;await store.call('event',{taskId:task.id,kind:'voice.timing',data:{transcriptionAfterEndMs:speechEndAt&&transcriptAt>=speechEndAt?transcriptAt-speechEndAt:null,pauseAfterTranscriptMs:transcriptAt?Math.max(0,commitAt-transcriptAt):null,speechEndToTaskMs:speechEndAt?Math.max(0,Date.now()-speechEndAt):null}});}}
  await brain.wait();const task=brain.current;const reply=task?.result?.summary||task?.question?.question||task?.error||'Task started.';
- if(responseEpoch!==undefined&&responseEpoch===voiceEpoch)await say(reply,responseEpoch);return reply;
+ if(responseEpoch!==undefined&&responseEpoch===voiceEpoch)await speechIdle();return reply;
 }
 let stopPromise:Promise<any>|null=null;
 async function stopActiveWork(){
  if(stopPromise)return stopPromise;
- stopPromise=(async()=>{voiceRequested=false;voiceEpoch++;clearVoiceTurn();speaking=false;stopWake();emit('voiceSpeaking',false);emit('voiceProcessing',false);emit('voiceCancelPlayback',true);
+ stopPromise=(async()=>{voiceRequested=false;voiceEpoch++;voiceProcessing=false;cancelAllSpeech();clearVoiceTurn();speaking=false;stopWake();emit('voiceSpeaking',false);emit('voiceProcessing',false);emit('voiceCancelPlayback',true);
  for(const p of playbackPending.values()){clearTimeout(p.timer);p.reject(new Error('Playback cancelled'));}playbackPending.clear();if(voice){voice.terminate();voice=null;}
  generation++;if(shell)await killTree(shell);await brain.cancel();emit('status',{text:'Ready'});return {stopped:true};})().finally(()=>{stopPromise=null;});return stopPromise;
 }
@@ -130,7 +201,9 @@ async function dispatchTracked(op:string,a:any={}){if(op==='stop')return stopAct
 async function dispatch(op:string,a:any={}){switch(op){
  case 'state':return {tasks:await brain.list(),currentTask:brain.current,configured:!!process.env.MODEL_API_KEY,browser:tools.browser.connected,browserConfig:await store.call('config',{key:'browser'}),memory:await store.call('memory')};
  case 'submitTask':{const startGeneration=generation,browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)throw new Error('Task cancelled before execution');return brain.submit(String(a.text||''),{browser,...a.context});}
+ case 'recordUiTiming':{if(!['previewPaintMs','graphPaintMs'].includes(a.metric)||typeof a.taskId!=='string'||!Number.isFinite(a.latencyMs)||a.latencyMs<0||a.latencyMs>86400000)throw new Error('Invalid UI timing');if(!await brain.get(a.taskId))throw new Error('Task not found');await store.call('event',{taskId:a.taskId,kind:'timing.ui',data:{metric:a.metric,latencyMs:Math.round(a.latencyMs),from:'task-created',scope:'tasks-view'}});return true;}
  case 'answerQuestion':return brain.answer(a.taskId,a.questionId,a.value);
+ case 'muonPromptTopmost':{const handle=Number(a.handle);if(!Number.isSafeInteger(handle)||handle<=0)throw new Error('Invalid Muon window handle.');return nativeCall('muon_topmost',{handle,ownerPid:process.ppid},5000);}
  case 'pauseTask':return brain.pause(a.taskId);
  case 'resumeTask':return brain.resume(a.taskId);
  case 'cancelTask':return brain.cancel(a.taskId);
@@ -138,37 +211,47 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'getGraphSlice':return brain.slice(a.taskId);
  case 'listProcedures':return store.call('procedures');
  case 'getMemory':return store.call('memory');
- case 'correctMemory':if(brain.isRunning)throw new Error('Pause the current task before correcting memory');return store.call('remember',{...a,id:randomUUID(),source:'user',taskId:brain.current?.id||null});
- case 'configureBrowser':{if(brain.isRunning)throw new Error('Pause the current task first');if(!['chrome','msedge'].includes(a.channel)||!/^Default$|^Profile [0-9]+$/.test(a.profile))throw new Error('Use Chrome/Edge and a profile directory such as Default or Profile 1');await tools.browser.close();return store.call('setConfig',{key:'browser',value:{profile:a.profile,channel:a.channel}});}
+ case 'forgetMemory':return store.call('memoryForget',a);
+ case 'correctMemory':return store.call('remember',{...a,id:randomUUID(),source:'user',taskId:brain.current?.id||null});
+ case 'browserBridgeStatus':return {profiles:await tools.browser.listProfiles(),associations:await tools.browserCoordinator.associations(),extensionPath:path.join(root,'browser-extension')};
+ case 'setupBrowserBridge':return installBrowserHost(root,dataDir);
+ case 'mapBrowserProfile':{if(!tools.browser.bridge)throw new Error('Browser bridge unavailable');const id=String(a.id||''),legacy=String(a.legacyProfile||''),pair=tools.browser.bridge.list().find(p=>p.id===id);if(!pair)throw new Error('That browser profile is not paired.');if(legacy&&!(await tools.browser.listProfiles()).some(p=>p.channel===pair.channel&&p.profile===legacy))throw new Error('Choose an installed profile.');return tools.browser.bridge.updateProfile(id,String(a.label||''),legacy);}
+ case 'mapBrowserSite':case 'forgetBrowserSite':case 'configureBrowser':throw new Error('Browser configuration has been replaced by shared Memory and Diagnostics.');
  case 'configureServices':{if(!Array.isArray(a.services))throw new Error('Expected service list');for(const s of a.services){if(!s.id||!s.documentationUrl||!['http:','https:'].includes(new URL(s.baseUrl).protocol)||!Array.isArray(s.methods))throw new Error('Every API needs ID, base URL, documentation URL and methods');}return store.call('setConfig',{key:'services',value:a.services});}
  case 'getServices':return store.call('config',{key:'services'});
  case 'fixtureSubmit':if(process.env.AGENT_TEST!=='1')throw new Error('Fixture operation is disabled');return brain.submit(a.text||'Fixture task',a.context||{},{procedure:validateGraph(a.procedure),inputs:a.inputs||{}});
  case 'command':if(process.env.AGENT_TEST!=='1')throw new Error('Submit a task to use command tools');return commandRun(String(a.command||''),String(a.directory||''));
- case 'chat':return chat(String(a.text||''),Number.isInteger(a.responseEpoch)?a.responseEpoch:undefined);
+ case 'chat':return chat(String(a.text||''),Number.isInteger(a.responseEpoch)?a.responseEpoch:undefined,a.questionAtStart,a.voiceTiming);
  case 'setModelKey':process.env.MODEL_API_KEY=String(a.key||'');return {configured:!!process.env.MODEL_API_KEY};
- case 'audioHostReady':audioHostReady=!!a.ready;return null;
- case 'voiceConfigure':voicePauseMs=Math.max(300,Math.min(3000,Number(a.pauseMs)||900));endPhrases=Array.isArray(a.endPhrases)?a.endPhrases.filter((p:any)=>typeof p==='string'&&p.trim()).slice(0,12):endPhrases;selectedVoice=String(a.voiceId||'');return null;
+ case 'audioHostReady':audioHostReady=!!a.ready;if(audioHostReady)for(const ready of [...audioReadyWaiters])ready();return null;
+ case 'voiceConfigure':voicePauseMs=Math.max(300,Math.min(3000,Number(a.pauseMs)||900));endPhrases=Array.isArray(a.endPhrases)?a.endPhrases.filter((p:any)=>typeof p==='string'&&p.trim()).slice(0,12):endPhrases;selectedVoice=String(a.voiceId||'');selectedProvider=a.provider||null;return null;
  case 'voiceList':return nativeCall('voices');
+ case 'ttsTest':if(speaking||voiceRequested||speechDraining)throw new Error('Wait for speech to finish before testing a provider.');await queueSpeech('Hello, this is a test of the selected voice.',{provider:a.provider});return null;
+ case 'questionErrorSpeech':{const q=brain.current?.status==='waiting'?brain.current.question:null;if(q&&q.id===a.questionId&&q.taskId===a.taskId)announce(String(a.message||'').slice(0,1000),q.id);return null;}
  case 'wakeStart':return startWake(String(a.sensitivity||'normal'));
  case 'wakeAudio':if(wakeProcess?.stdin.writable)wakeProcess.stdin.write(Buffer.from(a.base64,'base64'));return null;
  case 'wakeStop':stopWake();return null;
  case 'playbackDone':{const p=playbackPending.get(String(a.id));if(p){clearTimeout(p.timer);playbackPending.delete(String(a.id));a.error?p.reject(new Error(String(a.error))):p.resolve();}return null;}
  case 'voiceStart':return startVoice();
  case 'voiceAudio':if(voice?.readyState===WebSocket.OPEN){const audio=Buffer.from(a.base64,'base64');voice.send(speaking?Buffer.alloc(audio.length):audio);}return null;
- case 'voiceStop':{voiceRequested=false;voiceEpoch++;clearVoiceTurn();speaking=false;emit('voiceSpeaking',false);emit('voiceProcessing',false);const ws=voice;if(!ws)return null;await new Promise<void>(resolve=>{let done=false;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(voice===ws)voice=null;resolve();};const timer=setTimeout(()=>{ws.terminate();finish();},1500);ws.once('close',finish);if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'endStream'}));else{ws.terminate();finish();}});return null;}
- case 'speak':await say(String(a.text));return null;
+ case 'voiceStop':{voiceRequested=false;voiceEpoch++;voiceProcessing=false;clearVoiceTurn();speaking=!!activeSpeech;if(!activeSpeech)emit('voiceSpeaking',false);emit('voiceProcessing',false);const ws=voice;if(!ws)return null;await new Promise<void>(resolve=>{let done=false;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(voice===ws)voice=null;resolve();};const timer=setTimeout(()=>{ws.terminate();finish();},1500);ws.once('close',finish);if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'endStream'}));else{ws.terminate();finish();}});return null;}
+ case 'speak':await queueSpeech(String(a.text));return null;
 
- case 'shutdown':voiceRequested=false;voiceEpoch++;stopWake();clearVoiceTurn();if(voice)voice.terminate();await brain.close();native?.kill();if(shell)await killTree(shell);setTimeout(()=>process.exit(0),100).unref();return null;
+ case 'shutdown':voiceRequested=false;voiceEpoch++;cancelAllSpeech();stopWake();clearVoiceTurn();if(voice)voice.terminate();await brain.close();native?.kill();if(shell)await killTree(shell);setTimeout(()=>process.exit(0),100).unref();return null;
  default:throw new Error('Unknown operation');}}
 async function main(){
  store=new Store(path.join(dataDir,'brain.sqlite'));await store.ready;
  tools=new Tools(root,dataDir,store,nativeCall,cancelNative,fn=>{takeover=fn;});
+ if(process.env.AGENT_TEST!=='1'&&!process.env.MUON_TEST_USER_DATA)await installBrowserHost(root,dataDir).catch((e:any)=>emit('warning','Browser connection helper needs repair: '+e.message));
+ await tools.browser.initializeBridge();
  let planner:Planner=new MetaPlanner(metaTransport(store),store);
  if(process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_MODEL!=='live')planner={plan:async(task,_c,_t,signal)=>{if(process.env.AGENT_TEST_MODEL==='delayed'&&task.request==='delayed test task')await new Promise<void>((resolve,reject)=>{const timer=setTimeout(resolve,5000);signal.addEventListener('abort',()=>{clearTimeout(timer);reject(new Error('Cancelled'));},{once:true});});return {procedure:validateGraph({id:randomUUID(),version:1,title:'Fixture response',description:'Fixture only, no action performed',inputs:[],outputs:[],entry:'done',nodes:[{id:'done',kind:'return',label:'Reply',values:{},summary:'Test reply'}],origin:'fixture'}),inputs:{}};},reason:async()=>({})};
  const embeddingCache=fs.existsSync(path.join(root,'models','embeddings'))?path.join(root,'models','embeddings'):path.join(dataDir,'models');
  const retriever=new Retriever(store,embeddingCache,process.env.AGENT_TEST==='1',m=>emit('warning',m));
- brain=new Runtime(store,retriever,planner,tools,emit);await brain.initialize();
- process.on('message',async(msg:any)=>{try{const result=await dispatchTracked(msg.op,msg.args||{});if(msg.id)process.send?.({id:msg.id,result});}catch(e:any){if(msg.id)process.send?.({id:msg.id,error:e.message||String(e)});}});
+ // Load the already-cached encoder, without watching the desktop or downloading at startup.
+ if(fs.existsSync(path.join(embeddingCache,'Xenova','all-MiniLM-L6-v2','751bff37182d3f1213fa05d7196b954e230abad9','onnx','model_quantized.onnx')))retriever.warm();
+ brain=new Runtime(store,retriever,planner,tools,runtimeEvent);await brain.initialize();tools.browser.onProgress=message=>emit('reply',message);tools.browser.onUserStop=()=>{void brain.cancel().then(()=>emit('taskCancelled',{message:'Browser access stopped. Your browser remains open.'})).catch(()=>{});};
+ process.on('message',async(msg:any)=>{try{const result=await dispatchTracked(msg.op,msg.args||{});if(msg.id)process.send?.({id:msg.id,result});}catch(e:any){if(msg.op==='submitTask')announce(String(e.message||e));if(msg.id)process.send?.({id:msg.id,error:e.message||String(e)});}});
  process.on('disconnect',()=>{void brain.close().finally(()=>{stopWake();native?.kill();shell?.kill();process.exit(0);});});emit('ready',true);
 }
 main().catch(e=>{emit('fatal',e.message);process.exit(1);});

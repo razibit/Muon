@@ -20,12 +20,17 @@ fs.writeFileSync(path.join(profile, 'muon-settings.json'), JSON.stringify({activ
   assert.ok(main&&mascot&&audio,'all three windows exist');
   await main.getByRole('heading',{name:'Conversation'}).waitFor();
   await mascot.getByRole('button',{name:'Talk to Muon'}).waitFor();
-  await main.waitForFunction(()=>window.muon.state().then(s=>s.workerReady&&s.audioReady),null,{timeout:30000});
+  let ready=false;for(let i=0;i<300&&!ready;i++){const s=await main.evaluate(()=>window.muon.state());ready=s.workerReady&&s.audioReady;if(!ready)await new Promise(r=>setTimeout(r,100));}assert.ok(ready,'worker and audio are ready');
+  for(let i=0;i<100;i++){if(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon mascot')?.isAlwaysOnTop()))break;await new Promise(r=>setTimeout(r,100));}
   const initial=await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().map(w=>({title:w.getTitle(),visible:w.isVisible(),bounds:w.getBounds(),resizable:w.isResizable(),always:w.isAlwaysOnTop()})));
   assert.ok(initial.find(w=>w.title==='Muon').resizable);
   assert.ok(initial.find(w=>w.title==='Muon mascot').visible&&initial.find(w=>w.title==='Muon mascot').always);
   assert.ok(!initial.find(w=>w.title==='Muon audio').visible);
   await main.getByRole('button',{name:'Settings',exact:true}).click();
+  await main.getByRole('heading',{name:'Diagnostics',exact:true}).waitFor();
+  assert.equal(await main.getByText('Remembered websites',{exact:true}).count(),0);
+  assert.equal(await main.getByText('Advanced browser options',{exact:true}).count(),0);
+  assert.equal(await main.getByRole('button',{name:'Save browser settings',exact:true}).count(),0);
   await main.getByLabel('End-of-speech pause').selectOption('1500');
   await main.getByLabel('Voice volume').fill('0');
   await main.getByLabel('Ending phrases').fill('go ahead, do it');
@@ -79,7 +84,7 @@ fs.writeFileSync(path.join(profile, 'muon-settings.json'), JSON.stringify({activ
   await restarted.waitForFunction(()=>window.muon && window.muon.state().then(s=>s.workerReady));
   const restored=await restarted.evaluate(()=>window.muon.state());
   assert.equal(restored.settings.volume,0);
-  assert.deepEqual(restored.settings.mascotPosition,saved.mascotPosition);
+  assert.ok(Math.abs(restored.settings.mascotPosition.x-saved.mascotPosition.x)<=2&&Math.abs(restored.settings.mascotPosition.y-saved.mascotPosition.y)<=2,'position survives restart within Windows DPI rounding');
   console.log('PASS: separate windows, settings, minimize, close, restore, Talk after stop and pause, voice error handling, encrypted key and restart persistence');
   console.log('Screenshots:',profile);
  }catch(e){console.error(e);process.exitCode=1;}finally{if(app)await app.close().catch(()=>{});}

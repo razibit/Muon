@@ -10,3 +10,6 @@ __pycache__/
 *.pyc
 
 models/
+
+.playwright-mcp/
+muon-development-traces/

@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Muon Browser Bridge",
+  "version": "0.1.0",
+  "description": "Connect Muon to tabs in this browser profile.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoKeBlnm2dx3LZvMYbHT9Qu4EWIrdY5twdwFRoamg5cWa8yoNvc8P3LSeJWTZrnkaqO5IhOFDMhU2HqctQqdn3vYsN3HIVrNdg48v5Hqbs7HbRQTuSWnbmjqar2cEZ4xFGEZCSX5hs7D9csn1GgQB+OeQA0tQr+QnhTRv9MCf4d2Xli7XhzL3JJ0vQkulpgP9JZ0OIx+yYhI4IE2J9qg3bSiGITgjiT+D+tfbxULPf+/EdbAYr326zysDIKHzqBVLkMB78/5ZgdGC/LiP2utj6rYna++pD1xW34jBvAseoGgm/+Skve80okVBSfbxOMWVeUhef85Z4Ei5WJ2bKiq4PwIDAQAB",
+  "minimum_chrome_version": "118",
+  "permissions": [
+    "tabs",
+    "debugger",
+    "scripting",
+    "storage",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "service.js"
+  },
+  "action": {
+    "default_title": "Muon Browser Bridge",
+    "default_popup": "popup.html"
+  }
+}
