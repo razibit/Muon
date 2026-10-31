@@ -25,13 +25,13 @@ async function capture(id:string,requestId:string){
 function stopPlayback(){if(!playing)return;const old=playing,id=playingId;playing=null;playingId='';old.pause();old.removeAttribute('src');if(playbackUrl)URL.revokeObjectURL(playbackUrl);playbackUrl='';window.muon.playbackDone({id,error:'Playback cancelled'});}
 async function play(message:any){
  stopPlayback();const bytes=Uint8Array.from(atob(message.wav),(c)=>c.charCodeAt(0));const blob=new Blob([bytes],{type:'audio/wav'});const url=URL.createObjectURL(blob);const audio=new Audio(url);playing=audio;playingId=String(message.id);playbackUrl=url;audio.volume=Math.max(0,Math.min(1,Number(message.volume)));
+ const done=(error?:string)=>{if(playing!==audio)return;playing=null;playingId='';URL.revokeObjectURL(url);playbackUrl='';window.muon.playbackDone({id:message.id,...(error?{error}:{})});};
  const sink=(audio as HTMLAudioElement & {setSinkId?:(id:string)=>Promise<void>}).setSinkId;
  if(message.speakerId&&message.speakerId!=='default'){
-  if(sink){try{await sink.call(audio,message.speakerId);}catch{window.muon.audioNotice('Selected speaker unavailable; using the system default.');}}
-  else window.muon.audioNotice('Speaker selection unavailable; using the system default.');
+  if(sink){try{await sink.call(audio,message.speakerId);}catch{done('Selected speaker is unavailable. Choose an available speaker in Settings.');return;}}
+  else {done('Speaker selection is unavailable. Choose the system default speaker in Settings.');return;}
  }
  if(playing!==audio)return;
- const done=(error?:string)=>{if(playing!==audio)return;playing=null;playingId='';URL.revokeObjectURL(url);playbackUrl='';window.muon.playbackDone({id:message.id,...(error?{error}:{})});};
  audio.onended=()=>done();audio.onerror=()=>done('Voice playback failed.');try{await audio.play();}catch(e:any){done(e?.message||'Voice playback failed.');}
 }
 window.muon.onAudio(message=>{if(message.type==='capture')capture(String(message.deviceId||'default'),String(message.requestId||''));if(message.type==='stopCapture')stopCapture();if(message.type==='enumerate')enumerate();if(message.type==='play')play(message);if(message.type==='stopPlayback')stopPlayback();});

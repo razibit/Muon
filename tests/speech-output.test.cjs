@@ -1,0 +1,54 @@
+const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),http=require('node:http');
+const {fork}=require('node:child_process'),{randomUUID}=require('node:crypto'),{once}=require('node:events');
+const {WebSocketServer}=require('ws');
+const {spokenQuestion,spokenResult,splitSpeech}=require('../dist/worker/speech.cjs');
+const root=path.resolve(__dirname,'..');
+
+test('spoken questions use visible labels and long output keeps every character',()=>{
+ const q={question:'Which items?',outputType:'array',options:[],kind:'input',choices:[{label:'First',value:{private:'not read'}},{label:'Second',value:2}],allowOther:true,selection:'multiple'};
+ assert.equal(spokenQuestion(q),'Which items? You can choose more than one. First, Second, Other.');
+ assert.equal(spokenQuestion({...q,question:'Continue?',outputType:'boolean',choices:[],allowOther:false,selection:'single'}),'Continue? Your options are: Yes, No.');
+ assert.equal(spokenResult('Done.',{answer:42}),'Done. Results: answer: 42.');
+ const text=('A long sentence with emoji 😀 and punctuation. ').repeat(130),parts=splitSpeech(text);
+ assert.equal(parts.join(''),text);assert.ok(parts.length>1);assert.ok(parts.every(p=>p.length<=1400));assert.ok(parts.every(p=>!/[\uD800-\uDBFF]$/.test(p)));
+});
+
+test('questions, answers and voice turns use one cancellable speech path',async t=>{
+ const requests=[],events=[],wav=Buffer.alloc(48);wav.write('RIFF',0);wav.write('WAVE',8);
+ const httpServer=http.createServer((req,res)=>{let body='';req.on('data',x=>body+=x);req.on('end',()=>{const input=JSON.parse(body).input;requests.push(input);if(input.startsWith('Hold question')||input.startsWith('Hold for stop'))return;if(input.startsWith('Failure question')){res.writeHead(401);res.end();return;}res.writeHead(200,{'content-type':'audio/wav'});res.end(wav);});});
+ await new Promise(resolve=>httpServer.listen(0,'127.0.0.1',resolve));
+ const wsServer=new WebSocketServer({port:0,host:'127.0.0.1'});await once(wsServer,'listening');const sessions=[];
+ wsServer.on('connection',socket=>{sessions.push(socket);socket.once('message',()=>socket.send(JSON.stringify({sessionId:'fixture'})));});
+ const data=fs.mkdtempSync(path.join(os.tmpdir(),'muon-speech-output-'));
+ const child=fork(path.join(root,'dist/worker/index.cjs'),[],{cwd:root,env:{...process.env,AGENT_ROOT:root,AGENT_DATA:data,AGENT_TEST:'1',MODEL_API_KEY:'fixture-key',AGENT_TEST_VOICE_URL:`ws://127.0.0.1:${wsServer.address().port}`},stdio:['ignore','ignore','inherit','ipc'],windowsHide:true});
+ const pending=new Map();
+ const call=(op,args={})=>new Promise((resolve,reject)=>{const id=randomUUID();pending.set(id,{resolve,reject});child.send({id,op,args},e=>{if(e){pending.delete(id);reject(e);}});});
+ child.on('message',m=>{if(m.event){events.push(m);if(m.event==='voicePlayback')void call('playbackDone',{id:m.data.id}).catch(()=>{});}if(m.id){const p=pending.get(m.id);if(p){pending.delete(m.id);m.error?p.reject(Error(m.error)):p.resolve(m.result);}}});
+ const wait=async(fn,label)=>{const until=Date.now()+12000;while(Date.now()<until){if(fn())return;await new Promise(r=>setTimeout(r,20));}throw Error('Timed out: '+label);};
+ const state=()=>call('state');
+ const fixture=(question,summary='Finished.')=>({id:randomUUID(),version:1,title:'Speech test',description:'Controlled fixture',inputs:[],outputs:[{name:'result',type:'boolean',description:'answer'}],entry:'ask',nodes:[{id:'ask',kind:'ask',label:'Ask',question,output:'answer',outputType:'boolean',choices:[{label:'Yes',value:true},{label:'No',value:false}],allowOther:false,next:'done'},{id:'done',kind:'return',label:'Done',values:{result:{$ref:'locals.answer'}},summary}],origin:'fixture'});
+ t.after(async()=>{if(child.connected)await call('shutdown').catch(()=>{});if(child.exitCode===null)await new Promise(resolve=>child.once('exit',resolve));for(const socket of wsServer.clients)socket.terminate();await new Promise(resolve=>wsServer.close(resolve));httpServer.closeAllConnections?.();await new Promise(resolve=>httpServer.close(resolve));const target=path.resolve(data);if(path.dirname(target)!==path.resolve(os.tmpdir())||!path.basename(target).startsWith('muon-speech-output-'))throw Error('Unexpected test profile');fs.rmSync(target,{recursive:true,force:true});});
+ await wait(()=>events.some(e=>e.event==='ready'),'worker');
+ await call('voiceConfigure',{pauseMs:300,endPhrases:[],voiceId:'tts:fixture',provider:{baseUrl:`http://127.0.0.1:${httpServer.address().port}/v1`,model:'mock',voice:'default',key:'fixture'}});await call('audioHostReady',{ready:true});
+ const submit=async args=>{for(let i=0;i<200;i++){try{return await call('fixtureSubmit',args);}catch(error){if(!String(error.message).includes('Finish or cancel'))throw error;await new Promise(r=>setTimeout(r,25));}}throw Error('Previous task did not finish');};
+ const getWaiting=async()=>{let result;for(let i=0;i<600;i++){result=await state();if(result.currentTask?.status==='waiting')return result.currentTask.question;await new Promise(r=>setTimeout(r,20));}throw Error('Question did not arrive');};
+ const getCompleted=async()=>{for(let i=0;i<600;i++){const s=await state();if(s.currentTask?.status==='completed')return;await new Promise(r=>setTimeout(r,20));}throw Error('Task did not complete');};
+ await submit({procedure:fixture('Choose now?','Typed answer completed.'),text:'typed task'});let q=await getWaiting();
+ await wait(()=>requests.some(x=>x.startsWith('Choose now?')),'question request');await wait(()=>events.some(e=>e.event==='voiceSpeaking'&&e.data===false),'question playback');
+ assert.deepEqual(requests.filter(x=>x.startsWith('Choose now?')),['Choose now? Your options are: Yes, No.']);
+ await call('questionErrorSpeech',{taskId:q.taskId,questionId:q.id,message:'Please choose Yes or No.'});await wait(()=>requests.includes('Please choose Yes or No.'),'spoken input error');
+ await call('questionErrorSpeech',{taskId:q.taskId,questionId:'stale',message:'Stale error must not be spoken.'});assert.ok(!requests.includes('Stale error must not be spoken.'));
+ await call('answerQuestion',{taskId:q.taskId,questionId:q.id,value:true});await getCompleted();await wait(()=>requests.includes('Typed answer completed. Results: result: true.'),'typed result');
+ await submit({procedure:fixture('Voice question?','Voice answer completed.'),text:'voice task'});q=await getWaiting();await wait(()=>requests.some(x=>x.startsWith('Voice question?')),'voice question');await wait(()=>events.filter(e=>e.event==='voiceSpeaking'&&e.data===false).length>=4,'voice question playback');
+ await call('voiceStart');await wait(()=>sessions.length===1,'voice connection');sessions[0].send(JSON.stringify({type:'speechComplete',turnId:'v1',transcript:'Yes'}));await getCompleted();await wait(()=>requests.includes('Voice answer completed. Results: result: true.'),'voice result');await wait(()=>events.some(e=>e.event==='voiceTurnComplete'),'voice turn completed');
+ assert.equal(requests.filter(x=>x==='Voice answer completed. Results: result: true.').length,1);await call('voiceStop');
+ await submit({procedure:fixture('Hold question?','After cancellation.'),text:'stale question'});q=await getWaiting();await wait(()=>requests.some(x=>x.startsWith('Hold question')),'held question');const playbackCount=events.filter(e=>e.event==='voicePlayback').length;
+ await call('answerQuestion',{taskId:q.taskId,questionId:q.id,value:true});await getCompleted();await wait(()=>requests.includes('After cancellation. Results: result: true.'),'result after stale question');await wait(()=>events.filter(e=>e.event==='voicePlayback').length>playbackCount,'result playback');assert.equal(events.filter(e=>e.event==='voicePlayback').length,playbackCount+1);
+ await submit({procedure:fixture('Failure question?'),text:'provider failure'});await getWaiting();await wait(()=>events.some(e=>e.event==='warning'&&String(e.data).includes('HTTP 401')),'provider failure warning');await call('stop');
+ const long=fixture('A long choice question?','Long question finished.');long.outputs[0].type='string';long.nodes[0].outputType='string';long.nodes[0].choices=Array.from({length:9},(_,i)=>({label:`Option ${i+1}: `+'word '.repeat(50),value:`value-${i}`}));
+ const before=requests.length,beforePlayback=events.filter(e=>e.event==='voicePlayback').length;await submit({procedure:long,text:'long question'});q=await getWaiting();const expected=spokenQuestion(q),chunks=splitSpeech(expected);
+ await wait(()=>requests.length>=before+chunks.length,'long question chunks');await wait(()=>events.filter(e=>e.event==='voicePlayback').length>=beforePlayback+chunks.length,'long question playback');assert.deepEqual(requests.slice(before,before+chunks.length),chunks);
+ await call('answerQuestion',{taskId:q.taskId,questionId:q.id,value:'value-0'});await getCompleted();await wait(()=>requests.includes('Long question finished. Results: result: value-0.'),'long question result');
+ await submit({procedure:fixture('Hold for stop?'),text:'stop while generating'});await getWaiting();await wait(()=>requests.some(x=>x.startsWith('Hold for stop')),'held speech for stop');const countAtStop=events.filter(e=>e.event==='voicePlayback').length;await call('stop');await new Promise(r=>setTimeout(r,100));assert.equal(events.filter(e=>e.event==='voicePlayback').length,countAtStop);
+});

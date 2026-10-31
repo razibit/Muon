@@ -77,7 +77,7 @@ async function nativeDrag(app,main,mascot,direction){
   await slider.focus();await slider.press('Home');await waitScale(main,50);
   let actual=await bounds(app);closeTo(actual.width,90);closeTo(actual.height,94);
   closeTo(actual.x+actual.width,original.x+original.width,3);closeTo(actual.y+actual.height,original.y+original.height,3);
-  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon mascot').webContents.send('muon:state',{phase:'idle',hasQuestion:true}));
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.getTitle()==='Muon mascot').webContents.send('muon:state',{phase:'idle',questionIndicator:true}));
   await mascot.getByRole('button',{name:'Open question'}).waitFor();
   const controls=await mascot.evaluate(()=>Object.fromEntries(['.resize-grip','.talk','.question-dot','.status-dot'].map(selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [selector,{left:r.left,right:r.right,top:r.top,bottom:r.bottom}];})));
   assert.ok(!intersects(controls['.resize-grip'],controls['.talk']));

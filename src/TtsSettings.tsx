@@ -1,0 +1,12 @@
+import React,{useState} from 'react';
+import type {TtsProvider} from '../desktop/settings';
+type Props={providers:TtsProvider[];onChange:(settings:any)=>void;onError:(message:string)=>void};
+const empty={id:'',name:'',baseUrl:'',model:'',voice:'',key:''};
+export function TtsSettings({providers,onChange,onError}:Props){
+ const [form,setForm]=useState(empty),[notice,setNotice]=useState(''),[busy,setBusy]=useState(false);
+ const field=(name:keyof typeof empty,value:string)=>setForm(f=>({...f,[name]:value}));
+ return <div className="settings-group"><h2>Text-to-speech providers</h2><p className="muted">Add an OpenAI-compatible speech API. The base URL should include its API version, for example https://example.com/v1. Each entry appears in Voice.</p>
+ {providers.map(p=><div className="setting-line" key={p.id}><span>{p.name} · {p.model} / {p.voice}</span><div className="button-row"><button className="soft" onClick={()=>{setForm({...p,key:''});setNotice('');}}>Edit</button><button className="soft" disabled={busy} onClick={async()=>{setBusy(true);setNotice('Testing voice…');try{await window.muon.ttsTest(p.id);setNotice('Voice test completed.');}catch(e:any){setNotice('');onError(e.message);}finally{setBusy(false);}}}>Test</button><button className="soft" onClick={async()=>{try{onChange(await window.muon.ttsRemove(p.id));if(form.id===p.id)setForm(empty);}catch(e:any){onError(e.message);}}}>Remove</button></div></div>)}
+ <div className="field-grid"><label>Name<input value={form.name} onChange={e=>field('name',e.target.value)} /></label><label>Base URL<input value={form.baseUrl} onChange={e=>field('baseUrl',e.target.value)} placeholder="https://example.com/v1" /></label><label>Model ID<input value={form.model} onChange={e=>field('model',e.target.value)} /></label><label>Voice ID<input value={form.voice} onChange={e=>field('voice',e.target.value)} /></label><label>API key<input type="password" autoComplete="off" value={form.key} onChange={e=>field('key',e.target.value)} placeholder={form.id?'Leave blank to keep saved key':'Enter API key'} /></label></div>
+ <div className="button-row"><button className="soft" onClick={async()=>{try{onChange(await window.muon.ttsSave(form));setForm(empty);setNotice('Provider saved.');}catch(e:any){onError(e.message);}}}>Save provider</button>{form.id&&<button className="soft" onClick={()=>setForm(empty)}>Cancel edit</button>}</div>{notice&&<p role="status">{notice}</p>}</div>;
+}
