@@ -7,9 +7,33 @@ export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:R
 export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;execute:(args:any,context:ToolContext)=>Promise<any>};
 export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;}
 const terminal=new Set(['completed','cancelled']);
-const normalized=(s:string)=>s.trim().replace(/\s+/g,' '); // Case-sensitive: never erase a filename/value distinction.
+const normalized=(s:string)=>s.trim(); // Preserve case and internal whitespace, including filenames.
 const stable=(value:any):any=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value;
-const requestKey=(text:string,context:Record<string,any>)=>normalized(text)+'\n'+JSON.stringify(stable(context));
+// Version keys so historic whitespace-collapsing bindings cannot match a distinct request.
+const requestKey=(text:string,context:Record<string,any>)=>'v2:'+normalized(text)+'\n'+JSON.stringify(stable(context));
+// Only replace one explicitly quoted input in an otherwise identical verified request.
+// Similarity scores or free-form captures are never authority for an action.
+function templateBinding(text:string,records:{request:string;inputs:Record<string,any>;procedure:Procedure}[]){
+ if(/[\x00-\x1f]/.test(text))return null;
+ const matches:{procedure:Procedure;inputs:Record<string,any>}[]=[];const request=normalized(text);
+ for(const record of records){
+  const p=record.procedure,keys=Object.keys(record.inputs);if(p.status!=='verified'||keys.length!==1||p.inputs.length!==1||p.inputs[0].type!=='string'||p.inputs[0].name!==keys[0])continue;
+  const name=keys[0],old=record.inputs[name];if(typeof old!=='string'||!old||/["\r\n]/.test(old))continue;
+  const quoted='"'+old+'"',at=record.request.indexOf(quoted);if(at<5||record.request.indexOf(quoted,at+1)!==-1)continue;
+  const prefix=record.request.slice(0,at+1),suffix=record.request.slice(at+quoted.length-1);
+  if(!request.startsWith(prefix)||!request.endsWith(suffix)||request.length<=prefix.length+suffix.length)continue;
+  const value=request.slice(prefix.length,request.length-suffix.length);if(!value||value.length>4096||/["\r\n\x00-\x1f]/.test(value))continue;
+  // Nested procedures and generated programs need deeper dependency analysis;
+  // never treat their superficial similarity as sufficient authority.
+  if(p.nodes.some(n=>['call','learn','reason'].includes(n.kind)||(n.kind==='action'||n.kind==='observe')&&(/^(shell\.|script\.|dependency\.)/.test(n.tool)||n.tool==='browser.run')))continue;
+  let referenced=false,hardcoded=false,inToolArgs=false;
+  const inspect=(v:any):void=>{if(typeof v==='string'){if(v.includes(old))hardcoded=true;return;}if(!v||typeof v!=='object')return;if(Array.isArray(v)){v.forEach(inspect);return;}if(Object.keys(v).length===1&&v.$ref===`inputs.${name}`){referenced=true;return;}Object.values(v).forEach(inspect);};
+  p.nodes.forEach(inspect);for(const n of p.nodes)if(n.kind==='observe'||n.kind==='action'){referenced=false;inspect(n.args);inToolArgs||=referenced;}
+  if(!inToolArgs||hardcoded)continue;
+  const inputs={[name]:value};try{validateBindings(p.inputs,inputs);}catch{continue;}matches.push({procedure:p,inputs});
+ }
+ const unique=new Map(matches.map(m=>[JSON.stringify([m.procedure.id,m.procedure.version,m.inputs]),m]));return unique.size===1?[...unique.values()][0]:null;
+}
 export class Runtime {
  private active:Task|null=null;private controller:AbortController|null=null;private running:Promise<void>|null=null;private reservation=false;private epoch=0;private creation:Promise<void>|null=null;
  constructor(readonly store:Store,private retriever:Retriever,private planner:Planner,private tools:ToolHost,private emit:(event:string,data:any)=>void){}
@@ -24,6 +48,7 @@ export class Runtime {
  get isRunning(){return !!this.running||this.reservation;}
  get current(){return this.active;}
  private async save(kind='task.state',data:any={}){if(!this.active)return;this.active.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task:this.active,event:{kind,data}});this.emit('task',this.active);this.emit('status',{taskId:this.active.id,text:this.active.status==='completed'?'Completed and verified':this.active.status});}
+ private async timing(taskId:string,phase:string,start:number){await this.store.call('event',{taskId,kind:'planning.phase',data:{phase,latencyMs:Date.now()-start}});}
  private check(signal:AbortSignal){signal.throwIfAborted();if(!this.active)throw new Error('Task missing');}
  async submit(text:string,context:Record<string,any>={},fixture?:{procedure:Procedure;inputs:Record<string,any>}){
   if(this.reservation||this.running||this.active&&!terminal.has(this.active.status))throw new Error('Finish or cancel the current task first.');
@@ -34,11 +59,13 @@ export class Runtime {
    const unfinished=(await this.list()).find(t=>!terminal.has(t.status));if(epoch!==this.epoch)throw new Error('Task cancelled before execution');if(unfinished){this.active=unfinished;throw new Error('Finish or cancel the current task first.');}
    const now=new Date().toISOString();const task:Task={id:randomUUID(),request:text.trim(),status:'planning',createdAt:now,updatedAt:now,frames:[],question:null,result:null,error:null,steps:0,repairs:0,pendingAction:null,planRevision:1,context:{...context,requestKey:requestKey(text,context)},timings:{}};
    this.active=task;await this.save('task.created');if(epoch!==this.epoch)throw new Error('Task cancelled before execution');this.launch(async signal=>{
-    const start=Date.now(),binding=fixture?null:await this.store.call('binding',{request:task.context.requestKey});let proposal=fixture;
+    const start=Date.now();let phase=Date.now();const binding=fixture?null:await this.store.call('binding',{request:task.context.requestKey});await this.timing(task.id,'binding',phase);let proposal=fixture;
     if(binding){const p=await this.store.call<Procedure>('procedure',{id:binding.procedureId,version:binding.version});if(p?.status==='verified')proposal={procedure:p,inputs:binding.inputs};}
-    if(!proposal){const candidates=await this.retriever.search(text);this.check(signal);proposal=await this.planner.plan(task,candidates,this.tools.catalog(),signal);this.check(signal);await this.register(proposal.procedure,task.id);}
+    if(!proposal&&!fixture){phase=Date.now();const rows=await this.store.call<any[]>('verifiedBindings',{prefix:normalized(text).slice(0,5),context:JSON.stringify(stable(context))});proposal=templateBinding(text,rows)||undefined;await this.timing(task.id,'template',phase);}
+    const templateReused=!!proposal&&!binding&&!fixture;
+    if(!proposal){phase=Date.now();const candidates=await this.retriever.search(text);await this.timing(task.id,'retrieval',phase);this.check(signal);task.context.planPreview=candidates.filter(p=>p.status==='verified').map(p=>p.title).slice(0,4);if(task.context.planPreview.length)await this.save('plan.preview');phase=Date.now();proposal=await this.planner.plan(task,candidates,this.tools.catalog(),signal);await this.timing(task.id,'modelAndValidation',phase);this.check(signal);await this.register(proposal.procedure,task.id);}
     else if(fixture)await this.register(fixture.procedure,task.id);
-    this.check(signal);validateBindings(proposal.procedure.inputs,proposal.inputs);task.context.initial={procedureId:proposal.procedure.id,version:proposal.procedure.version,inputs:proposal.inputs};task.frames=[this.frame(proposal.procedure,proposal.inputs)];task.context.completedGraphs=[];task.context.unverified=[];task.timings.planningMs=Date.now()-start;task.status='running';await this.save('plan.ready',{reused:!!binding});await this.execute(signal);
+    this.check(signal);validateBindings(proposal.procedure.inputs,proposal.inputs);task.context.initial={procedureId:proposal.procedure.id,version:proposal.procedure.version,inputs:proposal.inputs};task.frames=[this.frame(proposal.procedure,proposal.inputs)];task.context.completedGraphs=[];task.context.unverified=[];task.timings.planningMs=Date.now()-start;task.status='running';await this.save('plan.ready',{reused:!!binding||templateReused,reuseKind:templateReused?'template':binding?'exact':'none'});this.retriever.startIndexing?.(signal,task.id);await this.execute(signal);
    });return task;
   }finally{this.reservation=false;created();this.creation=null;}
  }
@@ -47,12 +74,14 @@ export class Runtime {
   const controller=new AbortController();this.controller=controller;
   this.running=(async()=>{try{await this.tools.startTask(this.active!.id,()=>{if(!controller.signal.aborted)void this.pause(this.active!.id,'Paused after physical input.').catch(()=>{});},(prefix,path)=>this.invalidate(prefix,path));await work(controller.signal);}
    catch(e:any){if(!controller.signal.aborted&&this.active){this.active.status='blocked';this.active.error=String(e.message||e);await this.save('task.blocked',{error:this.active.error});this.emit('reply',this.active.error);}}
-   finally{await this.tools.endTask().catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
+   finally{this.retriever.stopIndexing?.();await this.tools.endTask().catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
  }
  private async register(p:Procedure,taskId:string){
+  const phase=Date.now();
   const calls=p.nodes.filter(n=>n.kind==='call');const callees=await Promise.all(calls.map(n=>this.store.call<Procedure>('procedure',{id:n.procedureId,version:n.version})));validateGraph(p,(id,version)=>callees.find(x=>x?.id===id&&x.version===version));await this.store.call('saveProcedure',{procedure:p,taskId});
-  // Indexing is part of this task and is awaited; no idle learning is scheduled.
-  await this.retriever.index(p);
+  // Legacy fixture retrievers index inline; production records a durable pending index.
+  if(!this.retriever.startIndexing)await this.retriever.index(p);
+  await this.timing(taskId,'register',phase);
  }
  private scope(frame:Frame){return {inputs:frame.inputs,locals:frame.locals,context:this.active!.context};}
  private context(signal:AbortSignal):ToolContext{return {taskId:this.active!.id,signal,source:'agent',facts:this.active!.context,userAnswers:this.active!.context.userAnswers||{}};}
@@ -88,7 +117,7 @@ export class Runtime {
    const source=frame.procedure.nodes.find(n=>n.id===evidence.nodeId);if(!source||!['observe','reason'].includes(source.kind))throw new Error(`Stale subprocedure output ${key}; inspect its current state before reuse`);
    await this.refresh(frame,source,signal,seen,preserveBaselines);this.check(signal);
    if(source.kind==='observe')frame.locals[key]=await this.tools.run(source.tool,bind(source.args,this.scope(frame)),this.context(signal),true);
-   else if(source.kind==='reason'){const result=await this.planner.reason(source.instruction,bind(source.context,this.scope(frame)),signal);if(!accepts(source.outputType,result))throw new Error('Refreshed reasoning result has the wrong type');frame.locals[key]=result;}
+   else if(source.kind==='reason'){const result=await this.planner.reason(source.instruction,bind(source.context,this.scope(frame)),signal,this.active!.id);if(!accepts(source.outputType,result))throw new Error('Refreshed reasoning result has the wrong type');frame.locals[key]=result;}
    this.check(signal);evidence.observedStep=source.kind==='observe'?this.active!.steps:this.observedStep(frame,source);evidence.stale=false;evidence.baseline=false;seen.delete(key);await this.save('observation.refreshed',{nodeId:source.id,output:key});
   }
  }
@@ -111,7 +140,7 @@ export class Runtime {
      const p=await this.store.call<Procedure>('procedure',{id:node.procedureId,version:node.version});if(!p)throw new Error('Pinned procedure is unavailable');if(task.frames.length>=16||task.frames.some(f=>f.procedure.id===p.id))throw new Error('Recursive/deep procedure call blocked');const inputs=bind(node.args,scope);validateBindings(p.inputs,inputs);const child=this.frame(p,inputs,node.entry||p.entry);child.callerOutput=node.output;child.callerNext=node.next;child.callerResultPath=node.resultPath;task.frames.push(child);
     }
     else if(node.kind==='learn'){await this.expand(frame,node,node.instruction,signal);}
-    else if(node.kind==='reason'){const value=await this.planner.reason(node.instruction,bind(node.context,scope),signal);this.check(signal);if(!accepts(node.outputType,value))throw new Error('Reasoning result has the wrong type');frame.locals[node.output]=value;frame.evidence[node.output]={nodeId:node.id,kind:'reason',observedStep:this.observedStep(frame,node.context)};frame.nodeId=node.next!;}
+    else if(node.kind==='reason'){const value=await this.planner.reason(node.instruction,bind(node.context,scope),signal,task.id);this.check(signal);if(!accepts(node.outputType,value))throw new Error('Reasoning result has the wrong type');frame.locals[node.output]=value;frame.evidence[node.output]={nodeId:node.id,kind:'reason',observedStep:this.observedStep(frame,node.context)};frame.nodeId=node.next!;}
     else if(node.kind==='verify'){
      if(!node.condition.ref.startsWith('locals.'))throw new Error('Verify must use an observed result');
      const observed=this.observedStep(frame,{$ref:node.condition.ref}),outstanding=task.context.unverified||[];

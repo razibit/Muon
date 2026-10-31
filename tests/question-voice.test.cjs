@@ -32,4 +32,8 @@ test('voice answers typed choices and rejects an utterance for a replaced questi
  await call('voiceStop');await startVoice();await wait(()=>sessions.length>=3,'third voice session');
  sessions[2].send(JSON.stringify({type:'speechStart',turnId:'answer'}));sessions[2].send(JSON.stringify({type:'speechEnd',turnId:'answer'}));sessions[2].send(JSON.stringify({type:'speechComplete',turnId:'answer',transcript:'Yes'}));
  state=await stateUntil(s=>s.currentTask?.status==='completed','voice answer');assert.equal(state.currentTask.result.values.result,true);
+ await call('voiceStop');await startVoice();await wait(()=>sessions.length>=4,'new task voice session');
+ sessions[3].send(JSON.stringify({type:'speechStart',turnId:'new-task'}));sessions[3].send(JSON.stringify({type:'speechEnd',turnId:'new-task'}));sessions[3].send(JSON.stringify({type:'speechComplete',turnId:'new-task',transcript:'A fresh fixture task'}));
+ state=await stateUntil(s=>s.currentTask?.request==='A fresh fixture task'&&s.currentTask.status==='completed','new voice task');
+ const taskInfo=await call('getTask',{taskId:state.currentTask.id});const timing=taskInfo.events.find(e=>e.kind==='voice.timing');assert.ok(timing);assert.ok(timing.content.speechEndToTaskMs>=0);assert.ok(timing.content.pauseAfterTranscriptMs>=0);
 });

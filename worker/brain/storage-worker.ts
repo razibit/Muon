@@ -9,6 +9,7 @@ db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys
  CREATE TABLE IF NOT EXISTS procedures(id TEXT,version INTEGER,title TEXT,description TEXT,status TEXT,content TEXT,successes INTEGER DEFAULT 0,PRIMARY KEY(id,version));
  CREATE VIRTUAL TABLE IF NOT EXISTS procedure_search USING fts5(key UNINDEXED,text);
  CREATE TABLE IF NOT EXISTS vectors(key TEXT PRIMARY KEY,model TEXT,vector TEXT);
+ CREATE TABLE IF NOT EXISTS pending_vectors(key TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,status TEXT,updated TEXT,content TEXT);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,kind TEXT,created TEXT,content TEXT);
  CREATE INDEX IF NOT EXISTS event_task ON events(task_id,seq);
@@ -32,12 +33,14 @@ const ops:Record<string,(a:any)=>any>={
  catalog:()=>all('SELECT id,version,title,description,status,successes FROM procedures ORDER BY rowid DESC'),
  latestVersion:a=>get('SELECT COALESCE(MAX(version),0) AS version FROM procedures WHERE id=?',a.id).version,
  candidates:a=>(a.keys as string[]).slice(0,8).flatMap(key=>{const separator=key.lastIndexOf('@'),row=get('SELECT content FROM procedures WHERE id=? AND version=?',key.slice(0,separator),Number(key.slice(separator+1)));return row?[JSON.parse(row.content)]:[];}),
- saveProcedure:a=>transaction(()=>{const p=a.procedure;run('INSERT INTO procedures(id,version,title,description,status,content) VALUES(?,?,?,?,?,?)',p.id,p.version,p.title,p.description,p.status,JSON.stringify(p));run('INSERT INTO procedure_search(key,text) VALUES(?,?)',`${p.id}@${p.version}`,p.title+' '+p.description);event(a.taskId||null,'graph.revision',{id:p.id,version:p.version,evidence:a.evidence||[]});return p;}),
+ saveProcedure:a=>transaction(()=>{const p=a.procedure;run('INSERT INTO procedures(id,version,title,description,status,content) VALUES(?,?,?,?,?,?)',p.id,p.version,p.title,p.description,p.status,JSON.stringify(p));run('INSERT INTO procedure_search(key,text) VALUES(?,?)',`${p.id}@${p.version}`,p.title+' '+p.description);run('INSERT OR IGNORE INTO pending_vectors(key) VALUES(?)',`${p.id}@${p.version}`);event(a.taskId||null,'graph.revision',{id:p.id,version:p.version,evidence:a.evidence||[]});return p;}),
  promote:a=>transaction(()=>{const row=get('SELECT content FROM procedures WHERE id=? AND version=?',a.id,a.version);if(!row)return null;const p=JSON.parse(row.content);p.status='verified';run('UPDATE procedures SET status=?,content=?,successes=successes+1 WHERE id=? AND version=?','verified',JSON.stringify(p),a.id,a.version);event(a.taskId,'graph.verified',{id:a.id,version:a.version});return p;}),
  search:a=>{const words=String(a.query).match(/[\p{L}\p{N}_-]+/gu)||[];if(!words.length)return [];return all('SELECT key FROM procedure_search WHERE procedure_search MATCH ? ORDER BY rank,rowid DESC LIMIT 30',words.slice(0,30).map(w=>'"'+w+'"').join(' OR ')).map(r=>r.key);},
  vectors:()=>all('SELECT * FROM vectors').map(r=>({...r,vector:JSON.parse(r.vector)})),
- vector:a=>{run('INSERT OR REPLACE INTO vectors VALUES(?,?,?)',a.key,a.model,JSON.stringify(a.vector));return true;},
+ pendingVectors:()=>all('SELECT key FROM pending_vectors ORDER BY rowid LIMIT 100').map(r=>r.key),
+ vector:a=>transaction(()=>{run('INSERT OR REPLACE INTO vectors VALUES(?,?,?)',a.key,a.model,JSON.stringify(a.vector));run('DELETE FROM pending_vectors WHERE key=?',a.key);return true;}),
  binding:a=>{const r=get('SELECT * FROM bindings WHERE request=?',a.request);return r?{procedureId:r.procedure_id,version:r.version,inputs:JSON.parse(r.inputs)}:null;},
+ verifiedBindings:a=>all("SELECT b.request,b.inputs,p.content FROM bindings b JOIN procedures p ON p.id=b.procedure_id AND p.version=b.version WHERE p.status='verified' AND substr(b.request,1,3)='v2:' AND substr(b.request,4,5)=? AND substr(b.request,instr(b.request,char(10))+1)=?",a.prefix,a.context).map(r=>({request:r.request.slice(3,r.request.indexOf('\n')),inputs:JSON.parse(r.inputs),procedure:JSON.parse(r.content)})),
  saveBinding:a=>{run('INSERT OR REPLACE INTO bindings VALUES(?,?,?,?)',a.request,a.procedureId,a.version,JSON.stringify(a.inputs));return true;},
  memory:()=>({entities:all('SELECT * FROM entities').map(r=>({...r,aliases:JSON.parse(r.aliases)})),facts:all('SELECT * FROM facts f WHERE NOT EXISTS(SELECT 1 FROM facts n WHERE n.supersedes=f.id)').map(r=>({...r,value:JSON.parse(r.value)}))}),
  remember:a=>transaction(()=>{

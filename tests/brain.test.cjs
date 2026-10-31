@@ -66,6 +66,45 @@ test('successful learned request reuses graph with no new planner call and refre
  await brain.submit('read state');await brain.wait();assert.equal(brain.current.result.values.value,1);
  await brain.submit('read state');await brain.wait();assert.equal(brain.current.result.values.value,2);assert.equal(plans,1);
 });
+test('quoted verified parameter is rebound locally only for identical intent and context',async t=>{
+ const p=procedure([{id:'read',kind:'observe',label:'Read input',tool:'read',args:{folder:{$ref:'inputs.folder'}},output:'state',next:'done'},ret({value:{$ref:'locals.state.value'}})],{inputs:[port('folder')],outputs:[port('value')]});
+ let plans=0;const {brain,events}=await runtime(t,{plan:async()=>{plans++;return {procedure:procedure([ret()]),inputs:{}};}},{read:a=>({value:a.folder})});
+ await brain.submit('Inspect folder "first"',{profile:'A'},{procedure:p,inputs:{folder:'first'}});await brain.wait();
+ await brain.submit('Inspect folder "second"',{profile:'A'});await brain.wait();assert.equal(brain.current.result.values.value,'second');assert.equal(plans,0);
+ await brain.submit('Inspect folder "third"',{profile:'A'});await brain.wait();assert.equal(brain.current.result.values.value,'third');assert.equal(plans,0,'equivalent prior templates do not cause ambiguity');
+ assert.ok(events.some(e=>e.event==='task'&&e.data.context?.initial?.inputs?.folder==='second'));
+ await brain.submit('Delete folder "fourth"',{profile:'A'});await brain.wait();assert.equal(plans,1,'different action falls back to planning');
+ await brain.submit('Inspect folder "fifth"',{profile:'B'});await brain.wait();assert.equal(plans,2,'different profile falls back');
+});
+test('hardcoded values in verified graphs never qualify for parameter reuse',async t=>{
+ const p=procedure([{id:'read',kind:'observe',label:'Read input',tool:'read',args:{folder:{$ref:'inputs.folder'},old:'first'},output:'state',next:'done'},ret()],{inputs:[port('folder')]});let plans=0;
+ const {brain}=await runtime(t,{plan:async()=>{plans++;return {procedure:procedure([ret()]),inputs:{}};}});
+ await brain.submit('Inspect folder "first"',{},{procedure:p,inputs:{folder:'first'}});await brain.wait();await brain.submit('Inspect folder "second"');await brain.wait();assert.equal(plans,1);
+});
+test('input values preserve internal whitespace and exact requests do not collapse whitespace',async t=>{
+ let plans=0;const p=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{folder:{$ref:'inputs.folder'}},output:'state',next:'done'},ret({folder:{$ref:'inputs.folder'}})],{inputs:[port('folder')],outputs:[port('folder')]});
+ const {brain}=await runtime(t,{plan:async()=>{plans++;return {procedure:procedure([ret()]),inputs:{}};}});
+ await brain.submit('Inspect folder "first"',{},{procedure:p,inputs:{folder:'first'}});await brain.wait();
+ await brain.submit('Inspect folder "two  spaces"');await brain.wait();assert.equal(brain.current.result.values.folder,'two  spaces');assert.equal(plans,0);
+ await brain.submit('Inspect  folder "first"');await brain.wait();assert.equal(plans,1,'literal spacing in request framing is significant');
+ await brain.submit('Inspect folder "line\nbreak"');await brain.wait();assert.equal(plans,2,'control characters cannot be used as a template capture');
+});
+test('legacy whitespace-normalized bindings cannot produce an exact or template hit',async t=>{
+ const p=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{folder:{$ref:'inputs.folder'}},output:'state',next:'done'},ret()],{inputs:[port('folder')]});let plans=0;
+ const {brain,store}=await runtime(t,{plan:async()=>{plans++;return {procedure:procedure([ret()]),inputs:{}};}});
+ await brain.submit('seed task',{},{procedure:p,inputs:{folder:'A  B'}});await brain.wait();
+ await store.call('saveBinding',{request:'Inspect file "A B"\n{}',procedureId:p.id,version:1,inputs:{folder:'A  B'}});
+ await brain.submit('Inspect file "A B"');await brain.wait();assert.equal(plans,1);assert.equal(brain.current.status,'completed');
+});
+test('repeated literals and pinned child procedures do not qualify for parameter reuse',async t=>{
+ let plans=0;const {brain,store}=await runtime(t,{plan:async()=>{plans++;return {procedure:procedure([ret()]),inputs:{}};}});
+ const direct=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{folder:{$ref:'inputs.folder'}},output:'state',next:'done'},ret()],{inputs:[port('folder')]});
+ await brain.submit('Compare "first" with "first"',{},{procedure:direct,inputs:{folder:'first'}});await brain.wait();
+ await brain.submit('Compare "second" with "second"');await brain.wait();assert.equal(plans,1);
+ const child=procedure([ret()],{inputs:[port('folder')]});await store.call('saveProcedure',{procedure:child});
+ const parent=procedure([{id:'call',kind:'call',label:'Child',procedureId:child.id,version:1,args:{folder:{$ref:'inputs.folder'}},output:'r',next:'done'},ret()],{inputs:[port('folder')]});
+ await brain.submit('Inspect folder "first"',{},{procedure:parent,inputs:{folder:'first'}});await brain.wait();await brain.submit('Inspect folder "second"');await brain.wait();assert.equal(plans,2);
+});
 test('newly discovered subpath rewires a new revision; next run reuses the discovered path',async t=>{
  const gap=procedure([{id:'gap',kind:'learn',label:'Discover',instruction:'Find an operation',output:'discovered',next:'done'},ret()]);const child=procedure([{id:'read',kind:'observe',label:'Read',tool:'read',args:{},output:'state',next:'done'},ret()]);let plans=0;
  const {brain,store}=await runtime(t,{plan:async()=>({procedure:++plans===1?gap:child,inputs:{}})});

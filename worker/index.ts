@@ -158,21 +158,22 @@ function startVoice(){
  cancelAllSpeech();
  speaking=false;emit('voiceSpeaking',false);
  const endpoint=process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_VOICE_URL?process.env.AGENT_TEST_VOICE_URL:'wss://api.meta.ai/v1/asr/realtime';
- const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;let turnQuestion:{taskId:string;id:string}|null|undefined;
+ const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;let turnQuestion:{taskId:string;id:string}|null|undefined;let speechEndAt=0,transcriptAt=0;
  const captureQuestion=()=>{const q=brain.current?.status==='waiting'?brain.current.question:null;return q?{taskId:q.taskId,id:q.id}:null;};
  const sessionQuestion=captureQuestion();
  const commit=()=>{if(turnTimer)clearTimeout(turnTimer);turnTimer=null;const text=turnText.trim();turnText='';if(!text||!voiceRequested||epoch!==voiceEpoch||speaking)return;completed.clear();activeTurns.clear();turnOrder.clear();
    const questionAtStart=turnQuestion===undefined?captureQuestion():turnQuestion;turnQuestion=undefined;voiceProcessing=true;speaking=true;emit('voiceProcessing',true);emit('utterance',text);
-   dispatchTracked('chat',{text,responseEpoch:epoch,questionAtStart}).catch(err=>{if(epoch!==voiceEpoch)return;const q=brain.current?.status==='waiting'?brain.current.question:null;if(questionAtStart&&q?.id===questionAtStart.id&&q.taskId===questionAtStart.taskId){emit('questionError',{taskId:q.taskId,questionId:q.id,message:err.message});announce(err.message,q.id);}else{emit('warning',err.message);announce(err.message);}}).finally(async()=>{if(epoch!==voiceEpoch)return;await speechIdle();if(epoch!==voiceEpoch)return;voiceProcessing=false;speaking=!!activeSpeech;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
+   const voiceTiming={speechEndAt,transcriptAt,commitAt:Date.now()};speechEndAt=0;transcriptAt=0;
+   dispatchTracked('chat',{text,responseEpoch:epoch,questionAtStart,voiceTiming}).catch(err=>{if(epoch!==voiceEpoch)return;const q=brain.current?.status==='waiting'?brain.current.question:null;if(questionAtStart&&q?.id===questionAtStart.id&&q.taskId===questionAtStart.taskId){emit('questionError',{taskId:q.taskId,questionId:q.id,message:err.message});announce(err.message,q.id);}else{emit('warning',err.message);announce(err.message);}}).finally(async()=>{if(epoch!==voiceEpoch)return;await speechIdle();if(epoch!==voiceEpoch)return;voiceProcessing=false;speaking=!!activeSpeech;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
  };
  ws.on('open',()=>{ws.send(JSON.stringify({authorization:{accessToken:`Bearer ${process.env.MODEL_API_KEY}`},audioEncoding:'PCM_24KHZ',model:'muse-voice-transcribe-1.0',mode:'ENDPOINTING'}));});
  ws.on('message',data=>{try{if(epoch!==voiceEpoch)return;const e=JSON.parse(data.toString());
   if(e.sessionId)emit('voice','listening');
-  if(e.type==='speechStart'){if(turnQuestion===undefined)turnQuestion=captureQuestion();const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
-  if(e.type==='speechEnd'){activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
+  if(e.type==='speechStart'){speechEndAt=0;transcriptAt=0;if(turnQuestion===undefined)turnQuestion=captureQuestion();const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
+  if(e.type==='speechEnd'){speechEndAt=Date.now();activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
   if(e.type==='transcript')emit('transcript',{text:e.transcript,final:e.final});
   if(e.type==='speechComplete'&&e.transcript&&speaking&&turnQuestion){const current=captureQuestion();if((turnQuestion.id||null)!==(current?.id||null)||(turnQuestion.taskId||null)!==(current?.taskId||null)){clearVoiceTurn();turnQuestion=undefined;activeTurns.clear();completed.clear();emit('warning','The question changed while you were speaking. Please answer the current question.');return;}}
-  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){if(turnQuestion===undefined)turnQuestion=sessionQuestion;const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
+  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){transcriptAt=Date.now();if(turnQuestion===undefined)turnQuestion=sessionQuestion;const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
   if(e.type==='error')emit('warning',`Voice service error: ${String(e.message||'unknown')}`);
  }catch{}});
  ws.on('error',()=>{if(epoch===voiceEpoch)emit('warning','Voice connection failed.');});
@@ -180,12 +181,12 @@ function startVoice(){
 }
 
 
-async function chat(text:string,responseEpoch?:number,questionAtStart?:{taskId:string;id:string}|null){
+async function chat(text:string,responseEpoch?:number,questionAtStart?:{taskId:string;id:string}|null,voiceTiming?:{speechEndAt:number;transcriptAt:number;commitAt:number}){
  const startGeneration=generation;
  const current=brain.current?.status==='waiting'?brain.current.question:null;
  if(responseEpoch!==undefined&&questionAtStart!==undefined&&((questionAtStart?.id||null)!==(current?.id||null)||(questionAtStart?.taskId||null)!==(current?.taskId||null)))throw new Error('The question changed while you were speaking. Please answer the current question.');
  if(current){const q=current;await brain.answer(q.taskId,q.id,parseQuestionAnswer(q,text));}
- else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';await brain.submit(text,{browser});}
+ else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';const task=await brain.submit(text,{browser});if(voiceTiming){const {speechEndAt,transcriptAt,commitAt}=voiceTiming;await store.call('event',{taskId:task.id,kind:'voice.timing',data:{transcriptionAfterEndMs:speechEndAt&&transcriptAt>=speechEndAt?transcriptAt-speechEndAt:null,pauseAfterTranscriptMs:transcriptAt?Math.max(0,commitAt-transcriptAt):null,speechEndToTaskMs:speechEndAt?Math.max(0,Date.now()-speechEndAt):null}});}}
  await brain.wait();const task=brain.current;const reply=task?.result?.summary||task?.question?.question||task?.error||'Task started.';
  if(responseEpoch!==undefined&&responseEpoch===voiceEpoch)await speechIdle();return reply;
 }
@@ -200,6 +201,7 @@ async function dispatchTracked(op:string,a:any={}){if(op==='stop')return stopAct
 async function dispatch(op:string,a:any={}){switch(op){
  case 'state':return {tasks:await brain.list(),currentTask:brain.current,configured:!!process.env.MODEL_API_KEY,browser:tools.browser.connected,browserConfig:await store.call('config',{key:'browser'}),memory:await store.call('memory')};
  case 'submitTask':{const startGeneration=generation,browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)throw new Error('Task cancelled before execution');return brain.submit(String(a.text||''),{browser,...a.context});}
+ case 'recordUiTiming':{if(!['previewPaintMs','graphPaintMs'].includes(a.metric)||typeof a.taskId!=='string'||!Number.isFinite(a.latencyMs)||a.latencyMs<0||a.latencyMs>86400000)throw new Error('Invalid UI timing');if(!await brain.get(a.taskId))throw new Error('Task not found');await store.call('event',{taskId:a.taskId,kind:'timing.ui',data:{metric:a.metric,latencyMs:Math.round(a.latencyMs),from:'task-created',scope:'tasks-view'}});return true;}
  case 'answerQuestion':return brain.answer(a.taskId,a.questionId,a.value);
  case 'muonPromptTopmost':{const handle=Number(a.handle);if(!Number.isSafeInteger(handle)||handle<=0)throw new Error('Invalid Muon window handle.');return nativeCall('muon_topmost',{handle,ownerPid:process.ppid},5000);}
  case 'pauseTask':return brain.pause(a.taskId);
@@ -218,7 +220,7 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'getServices':return store.call('config',{key:'services'});
  case 'fixtureSubmit':if(process.env.AGENT_TEST!=='1')throw new Error('Fixture operation is disabled');return brain.submit(a.text||'Fixture task',a.context||{},{procedure:validateGraph(a.procedure),inputs:a.inputs||{}});
  case 'command':if(process.env.AGENT_TEST!=='1')throw new Error('Submit a task to use command tools');return commandRun(String(a.command||''),String(a.directory||''));
- case 'chat':return chat(String(a.text||''),Number.isInteger(a.responseEpoch)?a.responseEpoch:undefined,a.questionAtStart);
+ case 'chat':return chat(String(a.text||''),Number.isInteger(a.responseEpoch)?a.responseEpoch:undefined,a.questionAtStart,a.voiceTiming);
  case 'setModelKey':process.env.MODEL_API_KEY=String(a.key||'');return {configured:!!process.env.MODEL_API_KEY};
  case 'audioHostReady':audioHostReady=!!a.ready;if(audioHostReady)for(const ready of [...audioReadyWaiters])ready();return null;
  case 'voiceConfigure':voicePauseMs=Math.max(300,Math.min(3000,Number(a.pauseMs)||900));endPhrases=Array.isArray(a.endPhrases)?a.endPhrases.filter((p:any)=>typeof p==='string'&&p.trim()).slice(0,12):endPhrases;selectedVoice=String(a.voiceId||'');selectedProvider=a.provider||null;return null;
@@ -244,6 +246,8 @@ async function main(){
  if(process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_MODEL!=='live')planner={plan:async(task,_c,_t,signal)=>{if(process.env.AGENT_TEST_MODEL==='delayed'&&task.request==='delayed test task')await new Promise<void>((resolve,reject)=>{const timer=setTimeout(resolve,5000);signal.addEventListener('abort',()=>{clearTimeout(timer);reject(new Error('Cancelled'));},{once:true});});return {procedure:validateGraph({id:randomUUID(),version:1,title:'Fixture response',description:'Fixture only, no action performed',inputs:[],outputs:[],entry:'done',nodes:[{id:'done',kind:'return',label:'Reply',values:{},summary:'Test reply'}],origin:'fixture'}),inputs:{}};},reason:async()=>({})};
  const embeddingCache=fs.existsSync(path.join(root,'models','embeddings'))?path.join(root,'models','embeddings'):path.join(dataDir,'models');
  const retriever=new Retriever(store,embeddingCache,process.env.AGENT_TEST==='1',m=>emit('warning',m));
+ // Load the already-cached encoder, without watching the desktop or downloading at startup.
+ if(fs.existsSync(path.join(embeddingCache,'Xenova','all-MiniLM-L6-v2','751bff37182d3f1213fa05d7196b954e230abad9','onnx','model_quantized.onnx')))retriever.warm();
  brain=new Runtime(store,retriever,planner,tools,runtimeEvent);await brain.initialize();tools.browser.onUserStop=()=>{void brain.cancel().then(()=>emit('taskCancelled',{message:'Browser access stopped. Your browser remains open.'})).catch(()=>{});};
  process.on('message',async(msg:any)=>{try{const result=await dispatchTracked(msg.op,msg.args||{});if(msg.id)process.send?.({id:msg.id,result});}catch(e:any){if(msg.op==='submitTask')announce(String(e.message||e));if(msg.id)process.send?.({id:msg.id,error:e.message||String(e)});}});
  process.on('disconnect',()=>{void brain.close().finally(()=>{stopWake();native?.kill();shell?.kill();process.exit(0);});});emit('ready',true);
