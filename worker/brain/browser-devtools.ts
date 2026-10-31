@@ -15,12 +15,12 @@ export class DevtoolsBrowser {
  async connect(channel:BrowserChannel,userDataDir:string,signal?:AbortSignal){
   const cli=path.join(path.dirname(require.resolve('chrome-devtools-mcp/package.json')),'build','src','bin','chrome-devtools-mcp.js');
   if(this.testEndpoint){const u=new URL(this.testEndpoint);if(u.protocol!=='http:'||!['127.0.0.1','localhost'].includes(u.hostname))throw before('Use a local test endpoint.');}
-  const args=[cli,...(this.testEndpoint?[`--browser-url=${this.testEndpoint}`]:['--auto-connect',...(channel==='msedge'?[`--user-data-dir=${userDataDir}`]:[])]),'--no-usage-statistics','--no-performance-crux'];
+  const args=[cli,...(this.testEndpoint?[`--browser-url=${this.testEndpoint}`]:['--auto-connect',`--user-data-dir=${userDataDir}`]),'--no-usage-statistics','--no-performance-crux'];
   const env:Record<string,string>={ELECTRON_RUN_AS_NODE:'1',CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS:'1'};for(const k of ['PATH','SystemRoot','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA'])if(process.env[k])env[k]=process.env[k]!;
   const client=new Client({name:'muon',version:'0.3.0'}),transport=new StdioClientTransport({command:process.execPath,args,env,stderr:'pipe'});transport.stderr?.on('data',()=>{});this.client=client;this.intentional=false;
   transport.onclose=()=>{if(!this.intentional&&this.client===client){this.client=null;this.onDisconnect?.();}};
   try{await client.connect(transport,{signal,timeout:45000});const result=await this.call('list_pages',{},signal,120000);return {connected:true,mode:'devtools',tabs:this.pages(result),verified:true,profileIdentity:'browser-default-unverified'};}
-  catch(e:any){await this.close();throw before(`Could not connect to ${channel==='chrome'?'Chrome':'Edge'} debugging. Enable remote debugging in the browser and allow its connection prompt. ${String(e?.message||e)}`);}
+  catch(e:any){await this.close();signal?.throwIfAborted();throw before(`Could not connect to ${channel==='chrome'?'Chrome':'Edge'} debugging. Enable remote debugging in the browser and allow its connection prompt. ${String(e?.message||e)}`);}
  }
  private async call(name:string,args:any,signal?:AbortSignal,timeout=45000):Promise<any>{
   if(!this.client)throw before('The browser debugging connection is unavailable.');const result=await this.client.callTool({name,arguments:args},undefined,{signal,timeout});
@@ -32,6 +32,7 @@ export class DevtoolsBrowser {
   return section.split('\n').flatMap((line:string)=>{const m=line.match(/^(\d+):\s+(.+?)(\s+\[selected\])?(?:\s+isolatedContext=\S+)?$/);if(!m)return [];let label=m[2],url=label,title='';const at=label.lastIndexOf(' (');if(at>=0&&label.endsWith(')')){url=label.slice(at+2,-1);title=label.slice(0,at);}return [{id:Number(m[1]),url,title,selected:!!m[3]}];});
  }
  private target(){if(this.pageId===null)throw before('Open or select a browser tab first.');return this.pageId;}
+ clearTarget(){this.pageId=null;}
  private async evaluate(fn:string,signal:AbortSignal,args?:string[]){
   const result=await this.call('evaluate_script',{pageId:this.target(),function:fn,...(args?{args}:{}),waitForStableDom:false},signal);const text=(result.content||[]).filter((x:any)=>x.type==='text').map((x:any)=>x.text).join('\n');const match=text.match(/```json\s*\n([\s\S]*?)\n```/);if(!match)throw new Error('The browser did not return a readable script result.');return match[1].trim()==='undefined'?null:JSON.parse(match[1]);
  }

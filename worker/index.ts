@@ -250,7 +250,7 @@ async function main(){
  const retriever=new Retriever(store,embeddingCache,process.env.AGENT_TEST==='1',m=>emit('warning',m));
  // Load the already-cached encoder, without watching the desktop or downloading at startup.
  if(fs.existsSync(path.join(embeddingCache,'Xenova','all-MiniLM-L6-v2','751bff37182d3f1213fa05d7196b954e230abad9','onnx','model_quantized.onnx')))retriever.warm();
- brain=new Runtime(store,retriever,planner,tools,runtimeEvent);await brain.initialize();tools.browser.onUserStop=()=>{void brain.cancel().then(()=>emit('taskCancelled',{message:'Browser access stopped. Your browser remains open.'})).catch(()=>{});};
+ brain=new Runtime(store,retriever,planner,tools,runtimeEvent);await brain.initialize();tools.browser.onProgress=message=>emit('reply',message);tools.browser.onUserStop=()=>{void brain.cancel().then(()=>emit('taskCancelled',{message:'Browser access stopped. Your browser remains open.'})).catch(()=>{});};
  process.on('message',async(msg:any)=>{try{const result=await dispatchTracked(msg.op,msg.args||{});if(msg.id)process.send?.({id:msg.id,result});}catch(e:any){if(msg.op==='submitTask')announce(String(e.message||e));if(msg.id)process.send?.({id:msg.id,error:e.message||String(e)});}});
  process.on('disconnect',()=>{void brain.close().finally(()=>{stopWake();native?.kill();shell?.kill();process.exit(0);});});emit('ready',true);
 }

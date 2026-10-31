@@ -5,7 +5,7 @@ import {Planner} from './model';
 import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,validateQuestionAnswer,testPredicate,graphSlice} from './graph';
 export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>;request?:string};
 export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;execute:(args:any,context:ToolContext)=>Promise<any>};
-export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;confirmBrowserProfile?(origin:string,profileId:string):Promise<any>;}
+export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask(status?:string):Promise<void>;cancel():Promise<void>;close():Promise<void>;confirmBrowserProfile?(origin:string,profileId:string):Promise<any>;}
 const terminal=new Set(['completed','cancelled']);
 // Older workers journaled browser.connect before checking whether a paired
 // profile was connected. This exact error arose before any page was touched.
@@ -77,7 +77,7 @@ export class Runtime {
   const controller=new AbortController();this.controller=controller;
   this.running=(async()=>{try{await this.tools.startTask(this.active!.id,()=>{if(!controller.signal.aborted)void this.pause(this.active!.id,'Paused after physical input.').catch(()=>{});},(prefix,path)=>this.invalidate(prefix,path));await work(controller.signal);}
    catch(e:any){if(!controller.signal.aborted&&this.active){this.active.status='blocked';this.active.error=String(e.message||e);await this.save('task.blocked',{error:this.active.error});this.emit('reply',this.active.error);}}
-   finally{this.retriever.stopIndexing?.();await this.tools.endTask().catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
+   finally{this.retriever.stopIndexing?.();await this.tools.endTask(this.active?.status).catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
  }
  private async register(p:Procedure,taskId:string){
   const phase=Date.now();
@@ -189,6 +189,10 @@ export class Runtime {
    }catch(e:any){
     if(signal.aborted)throw e;
     task.error=String(e.message||e);if(e.notDispatched)task.pendingAction=null;
+    if(e.code==='BROWSER_DEBUG_SETUP'&&e.notDispatched){
+     task.context.browserDebugQuestion={profileId:e.profileId,nodeId:node.id};task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:e.message,outputType:'string',options:[],choices:[{label:'Continue',value:'continue'},{label:'Use visible controls',value:'desktop'}],allowOther:false,selection:'single',kind:'browser-debug'};
+     task.status='waiting';task.error=null;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',task.question.question);return;
+    }
     if(e.code==='INPUT_REQUIRED'&&e.notDispatched){
      task.context.inputBinding=e.memoryBinding;task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:e.message,outputType:'object',options:[],choices:e.choices,allowOther:false,kind:'memory'};
      task.status='waiting';task.error=null;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',task.question.question);return;
@@ -239,6 +243,10 @@ export class Runtime {
   if(this.running)await this.running;if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');const t=this.active;if(!t||t.id!==taskId||t.status!=='waiting'||t.question?.id!==questionId)throw new Error('That question is no longer active');
   validateQuestionAnswer(t.question,value);
   const f=t.frames[t.frames.length-1],n=f.procedure.nodes.find(x=>x.id===f.nodeId);
+  if(t.question.kind==='browser-debug'){
+   const choice=t.context.browserDebugQuestion;if(!choice||choice.nodeId!==f.nodeId||!['continue','desktop'].includes(value))throw new Error('That browser choice is no longer active.');
+   t.context.browserDebugDecision={profileId:choice.profileId,action:value};delete t.context.browserDebugQuestion;t.question=null;t.status='running';await this.save('question.answered',{nodeId:f.nodeId,kind:'browser-debug'});this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
+  }
   if(t.question.kind==='memory'){
    if(t.context.inputBinding){const memoryRecord={...t.context.inputBinding,value,source:'user',taskId:t.id,evidence:{questionId,nodeId:f.nodeId},replaceCurrent:true};delete t.context.inputBinding;t.question=null;t.status='running';await this.save('question.answered',{questionId},memoryRecord);this.emit('question',null);this.launch(signal=>this.execute(signal));return t;}
    const requirement=t.context.memoryRequirement;

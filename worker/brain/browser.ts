@@ -5,14 +5,19 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import {execFile,spawn} from 'node:child_process';
+import {createHash,randomBytes} from 'node:crypto';
+import http from 'node:http';
 import {BrowserBridge} from './browser-bridge';
 import {DevtoolsBrowser} from './browser-devtools';
+import {traceBrowser} from './browser-trace';
 
 export type BrowserChannel='chrome'|'msedge';
 export type BrowserMode='auto'|'existing'|'fresh'|'extension'|'cdp'|'devtools';
 export interface BrowserConnectOptions {mode?:BrowserMode|string;cdpEndpoint?:string;headless?:boolean;profileId?:string;requireExisting?:boolean;scopeProfile?:boolean;scopeChannel?:boolean;}
 export interface BrowserProfileInfo {channel:BrowserChannel;profile:string;name:string;userDataDir:string;running:boolean|null;debuggable:boolean;cdpEndpoint:string|null;available:boolean;}
-type BrowserAdapterOptions={discover?:()=>Promise<BrowserProfileInfo[]>;launch?:(channel:BrowserChannel,profile:string)=>Promise<void>;connectionTimeoutMs?:number};
+export type BrowserProfile={id:string;installationId:string;channel:BrowserChannel;profile:string;name:string;installedName:string;paired:boolean;connected:boolean;running:boolean|null;available:boolean|null;mapped:boolean};
+type NativeCall=(op:string,args?:any,timeout?:number)=>Promise<any>;
+type BrowserAdapterOptions={discover?:()=>Promise<BrowserProfileInfo[]>;launch?:(channel:BrowserChannel,profile:string,url?:string,newWindow?:boolean)=>Promise<void>;connectionTimeoutMs?:number;native?:NativeCall;debugReady?:(channel:BrowserChannel,signal:AbortSignal)=>Promise<boolean>;createDebug?:()=>DevtoolsBrowser};
 function before(message:string){return Object.assign(new Error(message),{notDispatched:true});}
 function offline(message:string){return Object.assign(before(message),{code:'BROWSER_PROFILE_OFFLINE'});}
 
@@ -68,24 +73,109 @@ export async function listBrowserProfiles():Promise<BrowserProfileInfo[]>{
  }
  return out;
 }
-export async function launchBrowserProfile(channel:BrowserChannel,profile:string){
+export function installedProfileId(profile:Pick<BrowserProfileInfo,'channel'|'profile'|'userDataDir'>){
+ const key=[profile.channel,path.resolve(profile.userDataDir).toLowerCase(),profile.profile.toLowerCase()].join('\0');
+ return `installed:${profile.channel}:${createHash('sha256').update(key).digest('hex').slice(0,32)}`;
+}
+export async function launchBrowserProfile(channel:BrowserChannel,profile:string,url?:string,newWindow=false){
  const exe=browserExecutable(channel);if(!exe)throw before(`Install ${channel==='chrome'?'Chrome':'Edge'} before opening this profile.`);
  if(!profile||profile==='.'||profile==='..'||path.basename(profile)!==profile||/[\\/]/.test(profile))throw before('Choose an installed browser profile.');
- await new Promise<void>((resolve,reject)=>{const child=spawn(exe,[`--profile-directory=${profile}`],{detached:true,windowsHide:true,stdio:'ignore'});child.once('error',()=>reject(before('The browser profile could not be opened.')));child.once('spawn',()=>{child.unref();resolve();});});
+ if(url){const allowed=url.startsWith('http://127.0.0.1:')||url===(channel==='chrome'?'chrome://inspect/#remote-debugging':'edge://inspect/#remote-debugging');if(!allowed)throw before('Unsupported browser setup address.');}
+ await new Promise<void>((resolve,reject)=>{const child=spawn(exe,[`--profile-directory=${profile}`,...(newWindow?['--new-window']:[]),...(url?[url]:[])],{detached:true,windowsHide:true,stdio:'ignore'});child.once('error',()=>reject(before('The browser profile could not be opened.')));child.once('spawn',()=>{child.unref();resolve();});});
 }
 
 export class BrowserAdapter {
  private client:Client|null=null;private devtools:DevtoolsBrowser|null=null;private codeTool='';private session='';private mode='';private profileId='';private defaultProfileId='';private scopeProfile=false;private scopeChannel:BrowserChannel|null=null;private tabId:number|null=null;private tabSnapshot:{profileId:string;id:number}[]=[];private usedProfiles=new Set<string>();private newlyLaunched=new Set<string>();private stopped=false;
- readonly bridge:BrowserBridge|null;onUserStop:(()=>void)|null=null;
- constructor(dataDir?:string,private options:BrowserAdapterOptions={}){this.bridge=dataDir?new BrowserBridge(dataDir):null;if(this.bridge)this.bridge.onStop=(profileId)=>{if(this.mode==='muon'&&this.usedProfiles.has(profileId)){this.stopped=true;this.onUserStop?.();}};}
+ private pendingProbe:{profile:BrowserProfile;url:string;title:string;server:http.Server;handle:number;pid:number;setupOpened:boolean}|null=null;
+ private desktopTarget:{profile:BrowserProfile;handle:number;pid:number}|null=null;private debugUsed=false;private taskId='';
+ readonly bridge:BrowserBridge|null;onUserStop:(()=>void)|null=null;onProgress:((message:string)=>void)|null=null;onDesktopActivity:(()=>Promise<void>)|null=null;
+ constructor(private dataDir?:string,private options:BrowserAdapterOptions={}){this.bridge=dataDir?new BrowserBridge(dataDir):null;if(this.bridge)this.bridge.onStop=(profileId)=>{if(this.mode==='muon'&&this.usedProfiles.has(profileId)){this.stopped=true;this.onUserStop?.();}};}
  async initializeBridge(){await this.bridge?.start();}
  async discoverProfiles(){return (this.options.discover||listBrowserProfiles)();}
- beginTask(){this.stopped=false;}
- get connected(){return this.mode==='muon'?!!this.profileId&&!!this.bridge?.has(this.profileId):this.mode==='devtools'?!!this.devtools&&!!this.session:!!this.client&&!!this.session;}
- get sessionInfo(){return {connected:this.connected,session:this.session,mode:this.mode,profileId:this.profileId,tabId:this.tabId};}
+ beginTask(taskId=''){this.stopped=false;this.debugUsed=false;this.taskId=taskId;}
+ private trace(event:string,fields:{profileId?:string;driver?:string;phase?:string;reason?:string;durationMs?:number}={}){traceBrowser(this.dataDir,{event,taskId:this.taskId,...fields});}
+ get connected(){return this.mode==='desktop'?!!this.desktopTarget:this.mode==='muon'?!!this.profileId&&!!this.bridge?.has(this.profileId):this.mode==='devtools'?!!this.devtools&&!!this.session:!!this.client&&!!this.session;}
+ get sessionInfo(){return {connected:this.connected,session:this.session,mode:this.mode,profileId:this.profileId,tabId:this.tabId,taskActive:this.mode!=='devtools'||this.debugUsed};}
+ private activeDebug(){if(!this.devtools||!this.debugUsed)throw before('Select the browser profile for this task before using its tabs.');return this.devtools;}
  async listProfiles(){
   const installed=await this.discoverProfiles(),paired=this.bridge?.list()||[];
-  return [...paired.map(p=>{const found=installed.find(i=>i.channel===p.channel&&i.profile===p.legacyProfile);return {id:p.id,channel:p.channel,profile:p.legacyProfile||'',name:p.label,installedName:found?.name||'',paired:true,connected:p.connected,running:p.connected?true:found?.running??null,available:p.legacyProfile?!!found?.available:null,mapped:!!found};}),...installed.filter(p=>!paired.some(q=>q.channel===p.channel&&q.legacyProfile===p.profile)).map(p=>({id:'',channel:p.channel,profile:p.profile,name:p.name,installedName:p.name,paired:false,connected:false,running:p.running,available:p.available,mapped:false}))];
+  return [...paired.map(p=>{const found=installed.find(i=>i.channel===p.channel&&i.profile===p.legacyProfile);return {id:p.id,installationId:found?installedProfileId(found):'',channel:p.channel,profile:p.legacyProfile||'',name:p.label,installedName:found?.name||'',paired:true,connected:p.connected,running:p.connected?true:found?.running??null,available:p.legacyProfile?!!found?.available:null,mapped:!!found};}),...installed.filter(p=>!paired.some(q=>q.channel===p.channel&&q.legacyProfile===p.profile)).map(p=>({id:installedProfileId(p),installationId:installedProfileId(p),channel:p.channel,profile:p.profile,name:p.name,installedName:p.name,paired:false,connected:false,running:p.running,available:p.available,mapped:false}))];
+ }
+ private async closeProbe(){
+  const probe=this.pendingProbe;this.pendingProbe=null;if(!probe)return;
+  probe.server.closeAllConnections?.();await new Promise<void>(resolve=>probe.server.close(()=>resolve()));
+ }
+ private async waitForProbeWindow(title:string,channel:BrowserChannel,signal:AbortSignal){
+  if(!this.options.native)throw before('Windows browser controls are unavailable; cannot verify the selected profile.');
+  const deadline=Date.now()+(this.options.connectionTimeoutMs||20000);
+  while(Date.now()<deadline){signal.throwIfAborted();const result=await this.options.native('browserChallenge',{title,channel});if(result?.handle&&result?.pid)return result;await new Promise<void>((resolve,reject)=>{const timer=setTimeout(done,150);function done(){signal.removeEventListener('abort',abort);resolve();}function abort(){clearTimeout(timer);reject(signal.reason||new Error('Cancelled'));}signal.addEventListener('abort',abort,{once:true});});}
+  throw before('The selected profile opened, but Muon could not identify its browser window.');
+ }
+ private async prepareProbe(profile:BrowserProfile,signal:AbortSignal){
+  if(this.pendingProbe?.profile.id===profile.id)return this.pendingProbe;
+  await this.closeProbe();signal.throwIfAborted();
+  if(!profile.profile||!profile.available)throw before('This browser profile cannot be opened. Check Diagnostics.');
+  const token=randomBytes(18).toString('hex'),title=`Muon browser check ${token}`;
+  const server=http.createServer((request,response)=>{if(request.url!==`/${token}`){response.writeHead(404);response.end();return;}response.setHeader('Content-Type','text/html; charset=utf-8');response.setHeader('Cache-Control','no-store');response.end(`<!doctype html><title>${title}</title><p>Muon is checking this browser profile.</p>`);});
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',()=>{server.off('error',reject);resolve();});});
+  const address=server.address();if(!address||typeof address==='string'){server.close();throw before('Could not start the local browser check.');}
+  const url=`http://127.0.0.1:${address.port}/${token}`;const start=Date.now();
+  try{
+   this.trace('profile.launch',{profileId:profile.id,driver:'desktop',phase:'start'});
+   await (this.options.launch||launchBrowserProfile)(profile.channel,profile.profile,url,true);signal.throwIfAborted();
+   const window=await this.waitForProbeWindow(title,profile.channel,signal);
+   this.pendingProbe={profile,url,title,server,handle:window.handle,pid:window.pid,setupOpened:false};
+   this.trace('profile.launch',{profileId:profile.id,driver:'desktop',phase:'verified',durationMs:Date.now()-start});return this.pendingProbe;
+  }catch(error){server.closeAllConnections?.();await new Promise<void>(resolve=>server.close(()=>resolve()));throw error;}
+ }
+ private async debuggingReady(channel:BrowserChannel,signal:AbortSignal){
+  if(this.options.debugReady)return this.options.debugReady(channel,signal);
+  const endpoint=readDevToolsEndpoint(channel);return !!endpoint&&await probeOk(endpoint,1000,signal);
+ }
+ private setupRequired(profile:BrowserProfile){
+  const browser=profile.channel==='chrome'?'Chrome':'Edge';
+  const settings=profile.channel==='chrome'?'chrome://inspect/#remote-debugging':'edge://inspect/#remote-debugging';
+  return Object.assign(before(`In the ${browser} window Muon opened for ${profile.name}, open ${settings} and enable remote debugging, then choose Continue. When ${browser} asks, allow the connection. You can use visible controls instead.`),{code:'BROWSER_DEBUG_SETUP',profileId:profile.id});
+ }
+ private async desktopOpen(profile:BrowserProfile,url:string,signal:AbortSignal){
+  const probe=this.pendingProbe;if(!probe||probe.profile.id!==profile.id||!this.options.native)throw before('Muon could not identify the requested profile window.');
+  signal.throwIfAborted();await this.close(true);
+  this.desktopTarget={profile,handle:probe.handle,pid:probe.pid};this.profileId=profile.id;this.mode='desktop';this.session=`desktop:${profile.id}`;
+  await this.onDesktopActivity?.();signal.throwIfAborted();
+  this.trace('desktop.navigate',{profileId:profile.id,driver:'desktop',phase:'dispatch'});
+  try{const result=await this.options.native('browserNavigate',{handle:probe.handle,pid:probe.pid,url});return {...result,profileId:profile.id,mode:'desktop',verified:false};}
+  finally{await this.closeProbe();}
+ }
+ async openProfile(profile:BrowserProfile,url:string,signal:AbortSignal,decision?:'continue'|'desktop'){
+  signal.throwIfAborted();this.trace('route.start',{profileId:profile.id,phase:'start'});
+  if(decision!=='desktop'&&this.mode==='devtools'&&this.connected&&this.profileId===profile.id){this.debugUsed=true;this.trace('route.reuse',{profileId:profile.id,driver:'debugging'});return this.open(url,signal);}
+  if(profile.paired&&profile.connected){await this.connect('',profile.channel,signal,{mode:'existing',profileId:profile.id,scopeProfile:true,requireExisting:true});return this.open(url,signal,profile.id);}
+  if(profile.paired&&profile.mapped&&!this.pendingProbe){
+   try{await this.connect('',profile.channel,signal,{mode:'existing',profileId:profile.id,scopeProfile:true,requireExisting:true});return this.open(url,signal,profile.id);}
+   catch(error:any){signal.throwIfAborted();if(this.stopped||!error.notDispatched)throw error;this.trace('route.fallback',{profileId:profile.id,driver:'extension',reason:'not-connected'});}
+  }
+  const probe=await this.prepareProbe(profile,signal);
+  if(decision==='desktop')return this.desktopOpen(profile,url,signal);
+  if(decision!=='continue'&&!await this.debuggingReady(profile.channel,signal)){
+   if(!probe.setupOpened){const settings=profile.channel==='chrome'?'chrome://inspect/#remote-debugging':'edge://inspect/#remote-debugging';await (this.options.launch||launchBrowserProfile)(profile.channel,profile.profile,settings,false);probe.setupOpened=true;}
+   this.trace('debug.setup',{profileId:profile.id,driver:'debugging',phase:'waiting'});throw this.setupRequired(profile);
+  }
+  signal.throwIfAborted();this.onProgress?.('Allow Muon’s connection in the browser if it asks.');
+  const debug=this.options.createDebug?.()||new DevtoolsBrowser();await this.close(true);this.devtools=debug;this.mode='devtools';this.session=`devtools:${profile.channel}`;this.debugUsed=true;
+  debug.onDisconnect=()=>{if(this.devtools===debug){const inUse=this.debugUsed;this.stopped=true;this.devtools=null;this.mode='';this.session='';this.profileId='';this.trace('debug.stopped',{profileId:profile.id,driver:'debugging'});if(inUse)this.onUserStop?.();}};
+  try{
+   const installed=(await this.discoverProfiles()).find(p=>p.channel===profile.channel&&p.profile===profile.profile);if(!installed)throw before('The selected browser profile is no longer available.');
+   const started=Date.now();await debug.connect(profile.channel,installed.userDataDir,signal);signal.throwIfAborted();if(this.stopped)throw before('Browser access was stopped.');
+   const tabs=await debug.tabs(signal);const matches=tabs.tabs.filter((tab:any)=>tab.url===probe.url);
+   if(matches.length!==1){this.trace('identity.mismatch',{profileId:profile.id,driver:'debugging'});await debug.close();this.devtools=null;this.mode='';this.session='';return this.desktopOpen(profile,url,signal);}
+   this.profileId=profile.id;this.trace('identity.verified',{profileId:profile.id,driver:'debugging',durationMs:Date.now()-started});
+   await this.closeProbe();return this.open(url,signal);
+  }catch(error:any){
+   if(signal.aborted||this.stopped)throw error;
+   if(this.devtools===debug){await debug.close();this.devtools=null;this.mode='';this.session='';}
+   if(!error.notDispatched)throw error;
+   this.trace('route.fallback',{profileId:profile.id,driver:'debugging',reason:'unavailable'});return this.desktopOpen(profile,url,signal);
+  }
  }
  private resolveProfile(profile:string,channel:BrowserChannel,profileId?:string){
   const all=this.bridge?.list()||[];const requested=profileId||(/^[0-9a-f-]{36}$/.test(profile)?profile:'');
@@ -117,7 +207,7 @@ export class BrowserAdapter {
   if(mode==='devtools'){
    if(profile||options.profileId)throw before('Browser debugging cannot verify a named profile. Use the paired extension for that profile.');
    await this.close();const debug=new DevtoolsBrowser();this.devtools=debug;debug.onDisconnect=()=>{if(this.devtools===debug&&this.mode==='devtools'){this.stopped=true;this.onUserStop?.();}};
-   try{const result=await debug.connect(chan,browserUserDataDir(chan),signal);this.mode='devtools';this.session=`devtools:${chan}`;this.stopped=false;return {...result,session:this.session};}catch(e){if(this.devtools===debug)this.devtools=null;throw e;}
+   try{const result=await debug.connect(chan,browserUserDataDir(chan),signal);this.mode='devtools';this.session=`devtools:${chan}`;this.debugUsed=true;this.stopped=false;return {...result,session:this.session};}catch(e){if(this.devtools===debug)this.devtools=null;throw e;}
   }
   if(mode==='cdp'){
    const endpoint=options.cdpEndpoint?normalizeCdpEndpoint(options.cdpEndpoint):readDevToolsEndpoint(chan);
@@ -152,35 +242,49 @@ export class BrowserAdapter {
  private async code(body:string,signal:AbortSignal){const r=await this.call(this.codeTool,{code:`async (page) => { ${body} }`},signal);const text=(r.content as any[]).filter(x=>x.type==='text').map(x=>x.text).join('\n');const result=text.match(/### Result\s*\n([\s\S]*?)(?=\n### |$)/);if(result){try{return JSON.parse(result[1]);}catch{}}return {text};}
  private async extensionCall(method:string,args:any,signal?:AbortSignal,profileId=this.profileId){if(this.stopped)throw Object.assign(new Error('Browser access was stopped by the user.'),{notDispatched:true});if(!this.bridge||!profileId)throw Object.assign(new Error('Connect a paired browser profile first.'),{notDispatched:true});this.usedProfiles.add(profileId);return this.bridge.request(profileId,method,args,signal);}
  private target(){if(this.tabId===null)throw Object.assign(new Error('Open or select a tab first.'),{notDispatched:true});return this.tabId;}
- async observe(args:any,signal:AbortSignal){if(this.mode==='muon')return this.extensionCall('observe',{tabId:this.target()},signal);if(this.mode==='devtools')return this.devtools!.observe(signal);return this.code(`return {url:page.url(),title:await page.title(),text:(await page.locator('body').innerText()).slice(0,30000),snapshot:await page.locator('body').ariaSnapshot(),observedAt:Date.now()};`,signal);}
+ async observe(args:any,signal:AbortSignal){if(this.mode==='desktop'){
+  signal.throwIfAborted();const target=this.desktopTarget;if(!target||!this.options.native)throw before('The selected browser window is unavailable.');await this.onDesktopActivity?.();
+  const view=await this.options.native('inspect',{handle:target.handle,pid:target.pid});const controls=Array.isArray(view.controls)?view.controls:[];
+  return {title:view.title,text:controls.map((c:any)=>c.name).filter(Boolean).join('\n').slice(0,30000),snapshot:controls,handle:target.handle,profileId:target.profile.id,observedAt:Date.now(),route:'desktop'};
+ }if(this.mode==='muon')return this.extensionCall('observe',{tabId:this.target()},signal);if(this.mode==='devtools')return this.activeDebug().observe(signal);return this.code(`return {url:page.url(),title:await page.title(),text:(await page.locator('body').innerText()).slice(0,30000),snapshot:await page.locator('body').ariaSnapshot(),observedAt:Date.now()};`,signal);}
  async tabs(signal:AbortSignal,allProfiles=false){
-  if(this.mode==='devtools')return this.devtools!.tabs(signal);if(this.mode!=='muon')return this.call('browser_tabs',{action:'list'},signal);
+  if(this.mode==='desktop')return {tabs:this.desktopTarget?[{id:this.desktopTarget.handle,profileId:this.desktopTarget.profile.id,active:true}]:[],selectedTabId:this.desktopTarget?.handle,route:'desktop'};
+  if(this.mode==='devtools')return this.activeDebug().tabs(signal);if(this.mode!=='muon')return this.call('browser_tabs',{action:'list'},signal);
   const profiles=allProfiles?(this.bridge?.list().filter(p=>p.connected)||[]):(this.bridge?.list().filter(p=>p.id===this.profileId)||[]);const results=await Promise.all(profiles.map(async p=>(await this.extensionCall('tabs',{},signal,p.id)).map((t:any)=>({...t,profileId:p.id,profileName:p.label,channel:p.channel}))));const tabs=results.flat().map((t:any,index:number)=>({...t,windowIndex:t.index,index}));this.tabSnapshot=tabs.map((t:any)=>({profileId:t.profileId,id:t.id}));return {tabs,selectedTabId:this.tabId,selectedProfileId:this.profileId};
  }
  async select(index:number|undefined,signal:AbortSignal,tabId?:number,profileId?:string){
-  if(this.mode==='devtools')return this.devtools!.select(index,tabId,signal);if(this.mode!=='muon'){if(!Number.isInteger(index))throw new Error('Select a tab index.');await this.call('browser_tabs',{action:'select',index},signal);return {selected:index,verified:false};}
+  if(this.mode==='desktop'){if((tabId!==undefined&&tabId!==this.desktopTarget?.handle)||(index!==undefined&&index!==0))throw before('Desktop access only supports the selected browser window.');return {tabId:this.desktopTarget?.handle,verified:true};}
+  if(this.mode==='devtools')return this.activeDebug().select(index,tabId,signal);if(this.mode!=='muon'){if(!Number.isInteger(index))throw new Error('Select a tab index.');await this.call('browser_tabs',{action:'select',index},signal);return {selected:index,verified:false};}
   const entry=Number.isInteger(tabId)?{id:tabId!,profileId:profileId||this.profileId}:this.tabSnapshot[index!];if(!entry)throw Object.assign(new Error('List tabs again before selecting one.'),{notDispatched:true});
   const tabs=await this.extensionCall('tabs',{},signal,entry.profileId);if(!tabs.some((t:any)=>t.id===entry.id))throw Object.assign(new Error('That tab was closed; list tabs again.'),{notDispatched:true});this.profileId=entry.profileId;this.tabId=entry.id;return {profileId:this.profileId,tabId:this.tabId,verified:true};
  }
- async open(url:string,signal:AbortSignal,profileId?:string){
+ async open(url:string,signal:AbortSignal,profileId?:string):Promise<any>{
   const u=new URL(url);if(!['http:','https:'].includes(u.protocol))throw new Error('Use an HTTP(S) URL');
-  if(this.mode==='devtools')return this.devtools!.open(u.href,signal);if(this.mode!=='muon'){const result=await this.call('browser_tabs',{action:'new',url:u.href},signal);return {result,verified:false};}
+  if(this.mode==='desktop')return this.navigate(u.href,signal);
+  if(this.mode==='devtools')return this.activeDebug().open(u.href,signal);if(this.mode!=='muon'){const result=await this.call('browser_tabs',{action:'new',url:u.href},signal);return {result,verified:false};}
   const candidates=profileId?[profileId]:this.scopeProfile?[this.defaultProfileId]:(this.bridge?.list().filter(p=>p.connected&&(!this.scopeChannel||p.channel===this.scopeChannel)).map(p=>p.id)||[]);let matches:{profileId:string;tab:any}[]=[];
   for(const id of candidates){const tabs=await this.extensionCall('tabs',{},signal,id);for(const tab of tabs){try{const current=new URL(tab.url);const exact=current.origin===u.origin&&current.pathname===u.pathname&&current.search===u.search&&current.hash===u.hash;if(exact)matches.push({profileId:id,tab});}catch{}}}
   if(matches.length===1&&!matches[0].tab.active&&!this.newlyLaunched.has(matches[0].profileId)){this.profileId=matches[0].profileId;this.tabId=matches[0].tab.id;return {profileId:this.profileId,tabId:this.tabId,url:matches[0].tab.url,reused:true,verified:true};}
   const matchingProfiles=[...new Set(matches.map(m=>m.profileId))];if(matchingProfiles.length>1&&!profileId)throw before('Matching tabs are open in more than one profile. Choose the profile to use.');
   const destination=profileId||matchingProfiles[0]||this.defaultProfileId;const opened=await this.extensionCall('open',{url:u.href},signal,destination);this.newlyLaunched.delete(destination);this.profileId=destination;this.tabId=opened.tabId;return {...opened,profileId:destination,url:u.href,reused:false};
  }
- async navigate(url:string,signal:AbortSignal){const u=new URL(url);if(!['http:','https:'].includes(u.protocol))throw new Error('Use an HTTP(S) URL');if(this.mode==='devtools')return this.devtools!.navigate(u.href,signal);if(this.mode==='muon'){if(this.tabId===null)return this.open(u.href,signal);return this.extensionCall('navigate',{tabId:this.tabId,url:u.href},signal);}return this.code(`await page.goto(${JSON.stringify(u.href)},{waitUntil:'domcontentloaded',timeout:30000}); return {url:page.url(),verified:page.url()===${JSON.stringify(u.href)}};`,signal);}
- async run(source:string,signal:AbortSignal){if(typeof source!=='string'||source.length>50000)throw new Error('Provide a page script of at most 50,000 characters.');if(this.mode==='devtools')return this.devtools!.run(source,signal);if(this.mode==='muon')return this.extensionCall('run',{tabId:this.target(),source},signal);const script=`(async()=>{${source}\n})()`;return this.code(`return {value:await page.evaluate(${JSON.stringify(script)}),verified:false};`,signal);}
+ async navigate(url:string,signal:AbortSignal):Promise<any>{const u=new URL(url);if(!['http:','https:'].includes(u.protocol))throw new Error('Use an HTTP(S) URL');if(this.mode==='desktop'){const t=this.desktopTarget;if(!t||!this.options.native)throw before('The selected browser window is unavailable.');await this.onDesktopActivity?.();signal.throwIfAborted();return this.options.native('browserNavigate',{handle:t.handle,pid:t.pid,url:u.href});}if(this.mode==='devtools')return this.activeDebug().navigate(u.href,signal);if(this.mode==='muon'){if(this.tabId===null)return this.open(u.href,signal);return this.extensionCall('navigate',{tabId:this.tabId,url:u.href},signal);}return this.code(`await page.goto(${JSON.stringify(u.href)},{waitUntil:'domcontentloaded',timeout:30000}); return {url:page.url(),verified:page.url()===${JSON.stringify(u.href)}};`,signal);}
+ async run(source:string,signal:AbortSignal){if(typeof source!=='string'||source.length>50000)throw new Error('Provide a page script of at most 50,000 characters.');if(this.mode==='desktop')throw before('Page scripts are unavailable through visible Windows controls.');if(this.mode==='devtools')return this.activeDebug().run(source,signal);if(this.mode==='muon')return this.extensionCall('run',{tabId:this.target(),source},signal);const script=`(async()=>{${source}\n})()`;return this.code(`return {value:await page.evaluate(${JSON.stringify(script)}),verified:false};`,signal);}
  async act(a:any,signal:AbortSignal){
   const role=String(a.role||''),name=String(a.name||'');if(!role||!name)throw new Error('Use an observed accessible role and name');
-  if(this.mode==='muon')return this.extensionCall('act',{tabId:this.target(),...a},signal);if(this.mode==='devtools')return this.devtools!.act(a,signal);
+  if(this.mode==='desktop'){
+   const target=this.desktopTarget;if(!target||!this.options.native)throw before('The selected browser window is unavailable.');
+   const types:Record<string,string>={button:'Button',link:'Hyperlink',textbox:'Edit',checkbox:'CheckBox',combobox:'ComboBox',radio:'RadioButton'};
+   const actions:Record<string,string>={click:'invoke',fill:'fill',select:'select',check:'toggle'};
+   if(!types[role]||!actions[a.action])throw before('This browser action is unavailable through visible controls; inspect the page and use screen controls.');
+   await this.onDesktopActivity?.();signal.throwIfAborted();return this.options.native('control',{handle:target.handle,pid:target.pid,name,controlType:types[role],action:actions[a.action],value:a.value,strict:true});
+  }
+  if(this.mode==='muon')return this.extensionCall('act',{tabId:this.target(),...a},signal);if(this.mode==='devtools')return this.activeDebug().act(a,signal);
   let action='';const value=JSON.stringify(a.value??'');
   switch(a.action){case 'click':action='await target.click();';break;case 'fill':action=`await target.fill(${value}); return {value:await target.inputValue(),verified:(await target.inputValue())===${value}};`;break;case 'press':action=`await target.press(${value});`;break;case 'select':action=`await target.selectOption(${value});`;break;case 'check':action=`await target.setChecked(${a.value===true}); return {checked:await target.isChecked(),verified:(await target.isChecked())===${a.value===true}};`;break;case 'upload':action=`await target.setInputFiles(${value});`;break;default:throw new Error('Unsupported browser action');}
   return this.code(`const target=page.getByRole(${JSON.stringify(role)},{name:${JSON.stringify(name)},exact:true});if(await target.count()!==1)throw new Error('MUON_TARGET_MISSING: Target missing or ambiguous');if(await target.getAttribute('type')==='password')throw new Error('MUON_PASSWORD_FIELD: Enter passwords yourself');${action}return {dispatched:true,verified:false};`,signal);
  }
- async close(){const c=this.client,debug=this.devtools;const wasMuon=this.mode==='muon';this.client=null;this.devtools=null;this.session='';this.mode='';this.profileId='';this.defaultProfileId='';this.scopeProfile=false;this.scopeChannel=null;this.tabId=null;this.tabSnapshot=[];this.usedProfiles.clear();if(wasMuon)await this.bridge?.release();await debug?.close();await c?.close().catch(()=>{});}
- async finishTask(){if(this.mode==='muon'||this.mode==='devtools'||this.mode==='fresh')await this.close();}
+ async close(preserveProbe=false){const c=this.client,debug=this.devtools;const wasMuon=this.mode==='muon';this.trace('route.disconnect',{profileId:this.profileId,driver:this.mode||undefined});this.client=null;this.devtools=null;this.desktopTarget=null;this.session='';this.mode='';this.profileId='';this.defaultProfileId='';this.scopeProfile=false;this.scopeChannel=null;this.tabId=null;this.tabSnapshot=[];this.usedProfiles.clear();this.debugUsed=false;if(wasMuon)await this.bridge?.release();await debug?.close();await c?.close().catch(()=>{});if(!preserveProbe)await this.closeProbe();}
+ async finishTask(status?:string){this.debugUsed=false;this.devtools?.clearTarget();if(status!=='waiting')await this.closeProbe();if(this.mode==='muon'||this.mode==='fresh'||this.mode==='desktop')await this.close(status==='waiting');this.taskId='';}
  async shutdown(){await this.close();await this.bridge?.close();}
 }

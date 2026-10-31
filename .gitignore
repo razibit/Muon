@@ -12,3 +12,4 @@ __pycache__/
 models/
 
 .playwright-mcp/
+muon-development-traces/

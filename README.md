@@ -18,11 +18,11 @@ Save the Meta API key in Settings. Electron encrypts the saved key for the curre
 
 ### Connect an existing browser
 
-Muon does not close or restart existing Chrome or Edge windows. Its native connection helper is maintained automatically. If access needs repair, open **Settings → Diagnostics** and choose the affected profile. Diagnostics offers contextual repair steps and guided profile identification. Background access requires installing and pairing Muon Browser Bridge once in each desired profile; browser-owned permission steps remain visible.
+Muon does not close or restart existing Chrome or Edge windows during tasks. It can open an installed profile that is currently closed. A paired Muon Browser Bridge provides background access; an unpaired profile can instead use the browser's debugging connection or visible Windows controls. Browser-owned debugging setup and approval prompts must be completed in the browser. If access needs repair, open **Settings → Diagnostics**.
 
 Signed-in tasks resolve personal context through shared structured memory and current observations. Missing choices are asked during the task. Correct or forget learned facts in **Memory**. Muon can reuse an inactive matching tab or create a background tab. Stop and debugging-banner dismissal cancel access without closing the browser. Synthetic background actions may not work on sites requiring a trusted physical gesture; the planner can use observed Windows controls when appropriate.
 
-Public tasks can use isolated Playwright Chromium. Optional debugging remains an internal driver, with browser-required approval and unverified profile identity until inspected. Usage statistics and Chrome UX Report lookups remain disabled. There are no global browser mode controls or website mapping settings.
+Public tasks can use isolated Playwright Chromium. For debugging a selected profile, Muon opens a short-lived local identity-check page in the profile and verifies that the debugging connection can see that page before opening the requested site. If identity cannot be established, Muon uses visible controls or reports the limitation. A browser-approved debugging connection is retained idle between tasks while the browser permits it, until Stop, browser dismissal, or app exit. Usage statistics and Chrome UX Report lookups remain disabled. There are no global browser mode controls or website mapping settings.
 
 The local MiniLM encoder downloads on first use and is cached. There is no local conversational LLM yet. Missing encoder/network support falls back to indexed labels; a known executable path can run without new planning calls, but reasoning nodes and unknown tasks still need Meta.
 
@@ -85,3 +85,9 @@ The old website/profile choices are discarded on upgrade. Pairing remains intact
 Graph nodes declare typed `memoryRequirements` and read `memory.<name>`. Reusable question nodes declare `memoryBinding`; the answer and task checkpoint commit in one transaction. Temporary answers use task scope. `memory.find` filters records and `memory.resolve` returns resolved, missing, ambiguous or stale. Memory changes conservatively invalidate saved request bindings while historical action evidence remains intact.
 
 `capabilities.inspect` exposes browser drivers and registered Windows browsers. A pre-dispatch background failure can trigger graph repair using observed Windows controls. This is model-planned desktop fallback, not proof of support for every installed browser. Browser permission dialogs remain required. Stop cancels all task routes.
+
+### Development browser traces
+
+Development builds record bounded browser-routing metadata under the runtime's `muon-development-traces` directory. They exclude page content, credentials, full addresses, and raw profile names. `npm run build:release` removes this trace implementation and verifies the output contains no development trace marker or data. A future installer or portable packaging pipeline must use that release build and exclude user data. Normal task journals remain available for recovery and are separate from these development traces. The release command creates build output only; it does not yet create an installer or portable executable.
+
+`node tests/browser-native-routing.cjs` is an opt-in visible-window test using a temporary Chrome profile and a local page. It exercises debugging through a disposable test port and Windows controls, not the browser approval flow. `node tests/browser-approval-live.cjs` additionally needs a person to enable and approve debugging in its disposable Chrome window. Never substitute those fixture results for a signed-in-site check.

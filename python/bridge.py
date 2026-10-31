@@ -18,6 +18,46 @@ def window_info(h):
  _,pid=win32process.GetWindowThreadProcessId(h)
  return {'handle':h,'pid':pid,'title':win32gui.GetWindowText(h),'bounds':rect(h)}
 
+def ensure_window(h,pid):
+ if not win32gui.IsWindow(h) or win32process.GetWindowThreadProcessId(h)[1]!=pid:raise ValueError('Window changed; inspect it again')
+
+def focus_window(h):
+ if win32gui.IsIconic(h):win32gui.ShowWindow(h,9)
+ if win32gui.GetForegroundWindow()==h:return True
+ try:win32gui.SetForegroundWindow(h)
+ except Exception:pass
+ if win32gui.GetForegroundWindow()==h:return True
+ # Windows can give foreground permission to the currently active GUI thread.
+ # Attach briefly to that thread rather than sending keystrokes to another app.
+ from ctypes import wintypes
+ user32=ctypes.windll.user32;current=ctypes.windll.kernel32.GetCurrentThreadId()
+ foreground=win32gui.GetForegroundWindow();front_thread=win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
+ target_thread=win32process.GetWindowThreadProcessId(h)[0]
+ message=wintypes.MSG();user32.PeekMessageW(ctypes.byref(message),None,0,0,0)
+ attached=[]
+ try:
+  for thread in set([front_thread,target_thread]):
+   if thread and thread!=current and user32.AttachThreadInput(current,thread,True):attached.append(thread)
+  try:win32gui.BringWindowToTop(h);win32gui.SetForegroundWindow(h)
+  except Exception:pass
+ finally:
+  for thread in attached:user32.AttachThreadInput(current,thread,False)
+ return win32gui.GetForegroundWindow()==h
+
+def executable_name(pid):
+ from ctypes import wintypes
+ kernel=ctypes.windll.kernel32
+ kernel.OpenProcess.restype=wintypes.HANDLE
+ kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+ kernel.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+ kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+ handle=kernel.OpenProcess(0x1000,False,int(pid))
+ if not handle:return ''
+ try:
+  size=wintypes.DWORD(32768);name=ctypes.create_unicode_buffer(size.value)
+  return os.path.basename(name.value).lower() if kernel.QueryFullProcessImageNameW(handle,0,name,ctypes.byref(size)) else ''
+ finally: kernel.CloseHandle(handle)
+
 def physical_input_hook():
  # Only physical activity is reported, never key values. Injected agent input is excluded.
  from ctypes import wintypes
@@ -63,6 +103,29 @@ def desktop_handle(op,a):
   windows=[]
   win32gui.EnumWindows(lambda h,_:windows.append(window_info(h)) if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h) else None,None)
   return windows
+ if op=='browserChallenge':
+  title=str(a.get('title',''));channel=str(a.get('channel',''))
+  if not title.startswith('Muon browser check ') or channel not in ('chrome','msedge'):raise ValueError('Invalid browser check')
+  candidates=[]
+  def visit(h,_):
+   if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h).startswith(title):
+    info=window_info(h)
+    if executable_name(info['pid'])==('chrome.exe' if channel=='chrome' else 'msedge.exe'):candidates.append({'handle':h,'pid':info['pid']})
+  win32gui.EnumWindows(visit,None)
+  return candidates[0] if len(candidates)==1 else {}
+ if op=='browserNavigate':
+  from urllib.parse import urlparse
+  from pywinauto import keyboard
+  h=int(a['handle']);pid=int(a['pid']);url=str(a['url']);parsed=urlparse(url)
+  if parsed.scheme not in ('http','https') or not parsed.hostname:raise ValueError('Use an HTTP(S) address')
+  ensure_window(h,pid)
+  if not focus_window(h):raise ValueError('Browser window could not be focused; select it and resume')
+  keyboard.send_keys('^l');ensure_window(h,pid)
+  if win32gui.GetForegroundWindow()!=h:raise ValueError('Window focus changed during navigation')
+  keyboard.send_keys(''.join('{'+c+'}' if c in '+^%~(){}' else c for c in url),with_spaces=True)
+  ensure_window(h,pid)
+  if win32gui.GetForegroundWindow()!=h:raise ValueError('Window focus changed during navigation')
+  keyboard.send_keys('{ENTER}');captures.clear();return {'dispatched':True,'verified':False}
  if op=='browsers':
   import winreg
   found=[]
@@ -124,6 +187,7 @@ def desktop_handle(op,a):
    result.append({'handle':h,'bounds':actual,'matched':actual==desired})
   captures.clear();return {'windows':result,'verified':all(w['matched'] for w in result)}
  if op=='inspect':
+  if a.get('pid'):ensure_window(int(a['handle']),int(a['pid']))
   window=Desktop(backend='uia').window(handle=int(a['handle'])) if a.get('handle') else Desktop(backend='uia').window(title_re=a['title'])
   info=window_info(window.handle);controls=[]
   for c in window.descendants()[:400]:
@@ -137,9 +201,15 @@ def desktop_handle(op,a):
    except Exception: pass
   return {**info,'controls':controls,'observedAt':time.time()}
  if op=='control':
+  if a.get('pid'):ensure_window(int(a['handle']),int(a['pid']))
   window=Desktop(backend='uia').window(handle=int(a['handle']));kwargs={'title':str(a['name']),'control_type':str(a['controlType'])}
   if a.get('automationId'):kwargs['auto_id']=a['automationId']
-  control=window.child_window(**kwargs);control.wait('ready',timeout=5);target=control.wrapper_object()
+  if a.get('strict'):
+   matches=[c for c in window.descendants(control_type=kwargs['control_type']) if c.window_text()==kwargs['title'] and (not a.get('automationId') or c.element_info.automation_id==a['automationId'])]
+   if len(matches)!=1:raise ValueError('Target missing or ambiguous')
+   target=matches[0]
+  else:
+   control=window.child_window(**kwargs);control.wait('ready',timeout=5);target=control.wrapper_object()
   if getattr(target.element_info,'is_password',False):raise ValueError('Enter passwords yourself')
   action=a['action'];verified=False
   if action=='invoke':target.invoke()
@@ -166,7 +236,7 @@ def desktop_handle(op,a):
   while len(captures)>8:captures.pop(next(iter(captures)))
   return {'captureId':capture_id,'handle':h,'bounds':bounds,'width':img.width,'height':img.height,'dpi':ctypes.windll.user32.GetDpiForWindow(h),'timestamp':time.time(),'imageDataUrl':'data:image/png;base64,'+base64.b64encode(buffer.getvalue()).decode('ascii')}
  if op=='focus':
-  h=int(a['handle']);win32gui.ShowWindow(h,9);win32gui.SetForegroundWindow(h);return {'handle':h,'verified':win32gui.GetForegroundWindow()==h}
+  h=int(a['handle']);return {'handle':h,'verified':focus_window(h)}
  if op=='input':
   import hashlib
   from PIL import ImageGrab
@@ -200,7 +270,7 @@ def desktop_handle(op,a):
 
 def handle(op, a):
  if op=='ping': return {'ok':True}
- if op in ['watch','windows','browsers','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost']: return desktop_handle(op,a)
+ if op in ['watch','windows','browserChallenge','browserNavigate','browsers','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost']: return desktop_handle(op,a)
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
  if op=='voices':

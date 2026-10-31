@@ -326,3 +326,13 @@ test('a concurrent memory correction rejects stale dispatch before journaling an
  await assert.rejects(store.call('saveTask',{task:{id:'race-task',status:'running',context:{memoryRevision:revision}},event:{kind:'action.dispatched',data:{}}}),e=>e.notDispatched===true);
  assert.equal((await store.call('events',{taskId:'race-task'})).length,0);
 });
+
+test('browser debugging setup suspends before page dispatch and resumes the same node without saving a preference',async t=>{
+ const p=procedure([{id:'open',kind:'action',label:'Open site',tool:'browser.open',args:{url:'https://example.test/'},output:'opened',next:'done'},ret()]);let calls=0;
+ const {brain,store}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{'browser.open':(_args,c)=>{
+  calls++;const decision=c.facts.context.browserDebugDecision;if(!decision)throw Object.assign(new Error('Enable remote debugging.'),{code:'BROWSER_DEBUG_SETUP',notDispatched:true,profileId:'installed:fixture'});
+  assert.deepEqual(decision,{profileId:'installed:fixture',action:'desktop'});return {verified:true};
+ }});
+ await brain.submit('Open my page');await brain.wait();assert.equal(brain.current.status,'waiting');assert.equal(brain.current.pendingAction,null);assert.equal(brain.current.question.kind,'browser-debug');
+ const q=brain.current.question;await brain.answer(q.taskId,q.id,'desktop');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(calls,2);assert.equal((await store.call('memory')).facts.length,0);
+});

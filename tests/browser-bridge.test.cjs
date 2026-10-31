@@ -42,7 +42,7 @@ test('paired profiles route tabs without changing the default or guessing an acc
 });
 
 test('site routing asks when ambiguous, remembers a confirmed profile, and avoids active tabs',async t=>{
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-route-test-')),adapter=new BrowserAdapter(dir);await adapter.initializeBridge();
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-route-test-')),adapter=new BrowserAdapter(dir,{discover:async()=>[]});await adapter.initializeBridge();
  const personal=await fakeExtension(dir,{label:'Personal',tabs:[{id:1,url:'https://classroom.test/',active:true}]});
  const work=await fakeExtension(dir,{label:'Work',channel:'msedge',tabs:[{id:2,url:'https://classroom.test/course',active:false}]});
  const store=await sharedStore(t,dir);const coordinator=new BrowserCoordinator(adapter,store),signal=AbortSignal.timeout(10000);
@@ -99,8 +99,8 @@ test('public work can use a fresh browser without choosing a signed-in profile',
 });
 
 test('a legacy mode cannot select an unverified account through automatic routing',async t=>{
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-debug-memory-'));const adapter=new BrowserAdapter(dir);await adapter.initializeBridge();const store=await sharedStore(t,dir),coordinator=new BrowserCoordinator(adapter,store);
- t.after(()=>adapter.shutdown());await assert.rejects(coordinator.open('https://site.test/',{mode:'devtools',requireExisting:true},AbortSignal.timeout(5000)),e=>e.notDispatched&&/No background/.test(e.message));
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-debug-memory-'));const adapter=new BrowserAdapter(dir,{discover:async()=>[]});await adapter.initializeBridge();const store=await sharedStore(t,dir),coordinator=new BrowserCoordinator(adapter,store);
+ t.after(()=>adapter.shutdown());await assert.rejects(coordinator.open('https://site.test/',{mode:'devtools',requireExisting:true},AbortSignal.timeout(5000)),e=>e.notDispatched&&/No installed/.test(e.message));
 });
 
 test('an unmapped saved profile does not fall back to a different account',async t=>{
@@ -117,8 +117,8 @@ test('an explicitly named paired profile takes precedence over a saved legacy en
 });
 
 test('an unverified legacy connection requires confirmation and an unavailable endpoint is not a page action',async t=>{
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-legacy-offline-')),adapter=new BrowserAdapter(dir),coordinator=new BrowserCoordinator(adapter,await sharedStore(t,dir)),signal=AbortSignal.timeout(5000);t.after(async()=>{await adapter.shutdown();fs.rmSync(dir,{recursive:true,force:true});});
- await assert.rejects(coordinator.open('https://example.test/',{request:'Open my account',mode:'cdp',requireExisting:true},signal),e=>e.notDispatched&&/No background/.test(e.message));
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-legacy-offline-')),adapter=new BrowserAdapter(dir,{discover:async()=>[]}),coordinator=new BrowserCoordinator(adapter,await sharedStore(t,dir)),signal=AbortSignal.timeout(5000);t.after(async()=>{await adapter.shutdown();fs.rmSync(dir,{recursive:true,force:true});});
+ await assert.rejects(coordinator.open('https://example.test/',{request:'Open my account',mode:'cdp',requireExisting:true},signal),e=>e.notDispatched&&/No installed/.test(e.message));
  await assert.rejects(adapter.connect('','chrome',signal,{mode:'cdp',cdpEndpoint:'http://127.0.0.1:1'}),e=>e.notDispatched&&/not responding/.test(e.message));
 });
 
