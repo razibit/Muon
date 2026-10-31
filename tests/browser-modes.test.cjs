@@ -39,11 +39,18 @@ test('fresh mode opens a clean browser with no profile and no extension', async 
   const url = await localPage(t);
   const adapter = new BrowserAdapter();
   t.after(() => adapter.close());
-  const connected = await adapter.connect('', 'chrome', AbortSignal.timeout(60000), { mode: 'fresh', headless: true });
+  await assert.rejects(adapter.connect('', 'msedge', AbortSignal.timeout(5000), { mode: 'fresh', requireExisting: true }), /no saved login/i);
+  const connected = await adapter.connect('', 'msedge', AbortSignal.timeout(60000), { mode: 'fresh', headless: true });
   assert.equal(connected.connected, true);
-  assert.match(connected.session, /^fresh:/);
+  assert.equal(connected.session, 'fresh:chromium');
   await adapter.navigate(url, AbortSignal.timeout(30000));
   assert.match((await adapter.observe({}, AbortSignal.timeout(30000))).text, /Muon mode check/);
+  assert.doesNotMatch((await adapter.run('return navigator.userAgent;', AbortSignal.timeout(30000))).value, /Edg\//);
+  await adapter.run('document.cookie="fixture=present; path=/"; return document.cookie;', AbortSignal.timeout(30000));
+  await adapter.finishTask();assert.equal(adapter.connected,false);
+  await adapter.connect('', 'msedge', AbortSignal.timeout(60000), { mode: 'fresh', headless: true });
+  await adapter.navigate(url, AbortSignal.timeout(30000));
+  assert.equal((await adapter.run('return document.cookie;', AbortSignal.timeout(30000))).value,'');
 });
 
 test('cdp mode attaches to a debuggable browser and closing Muon leaves it running', async t => {

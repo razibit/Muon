@@ -27,6 +27,10 @@ fs.writeFileSync(path.join(profile, 'muon-settings.json'), JSON.stringify({activ
   assert.ok(initial.find(w=>w.title==='Muon mascot').visible&&initial.find(w=>w.title==='Muon mascot').always);
   assert.ok(!initial.find(w=>w.title==='Muon audio').visible);
   await main.getByRole('button',{name:'Settings',exact:true}).click();
+  await main.getByRole('heading',{name:'Diagnostics',exact:true}).waitFor();
+  assert.equal(await main.getByText('Remembered websites',{exact:true}).count(),0);
+  assert.equal(await main.getByText('Advanced browser options',{exact:true}).count(),0);
+  assert.equal(await main.getByRole('button',{name:'Save browser settings',exact:true}).count(),0);
   await main.getByLabel('End-of-speech pause').selectOption('1500');
   await main.getByLabel('Voice volume').fill('0');
   await main.getByLabel('Ending phrases').fill('go ahead, do it');

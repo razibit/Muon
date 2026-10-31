@@ -1,3 +1,4 @@
+import {installMemory} from './memory';
 import { parentPort, workerData } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
@@ -20,10 +21,11 @@ db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys
 const all=(sql:string,...args:any[])=>db.prepare(sql).all(...args) as any[];
 const get=(sql:string,...args:any[])=>db.prepare(sql).get(...args) as any;
 const run=(sql:string,...args:any[])=>db.prepare(sql).run(...args);
-function transaction(fn:()=>any){db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}
+let transactionDepth=0;
+function transaction(fn:()=>any){if(transactionDepth)return fn();db.exec('BEGIN IMMEDIATE');transactionDepth++;try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}finally{transactionDepth--;}}
 const event=(taskId:string|null,kind:string,value:any)=>run('INSERT INTO events(task_id,kind,created,content) VALUES(?,?,?,?)',taskId,kind,new Date().toISOString(),JSON.stringify(value));
 const ops:Record<string,(a:any)=>any>={
- saveTask:a=>transaction(()=>{run('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated=excluded.updated,content=excluded.content',a.task.id,a.task.status,a.task.updatedAt,JSON.stringify(a.task,(key,value)=>key==='imageDataUrl'?undefined:value));if(a.event)event(a.task.id,a.event.kind,a.event.data);return a.task;}),
+ saveTask:a=>transaction(()=>{if(a.event?.kind==='action.dispatched'&&a.task.context?.memoryRevision!==undefined&&a.task.context.memoryRevision!==ops.memoryRevision({}))throw Object.assign(new Error('Memory changed before action dispatch; resolve inputs again.'),{notDispatched:true});if(a.memoryRecord)ops.remember(a.memoryRecord);run('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated=excluded.updated,content=excluded.content',a.task.id,a.task.status,a.task.updatedAt,JSON.stringify(a.task,(key,value)=>key==='imageDataUrl'?undefined:value));if(a.event)event(a.task.id,a.event.kind,a.event.data);return a.task;}),
  task:a=>{const r=get('SELECT content FROM tasks WHERE id=?',a.id);return r?JSON.parse(r.content):null;},
  tasks:()=>all('SELECT content FROM tasks ORDER BY updated DESC LIMIT 100').map(r=>JSON.parse(r.content)),
  event:a=>{event(a.taskId||null,a.kind,a.data);return true;},
@@ -48,12 +50,13 @@ const ops:Record<string,(a:any)=>any>={
   run('INSERT INTO entities VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING',a.entity.id,a.entity.type,a.entity.name,JSON.stringify(a.entity.aliases||[]));
   if(a.source==='user')run('UPDATE entities SET name=?,aliases=? WHERE id=?',a.entity.name,JSON.stringify(a.entity.aliases||[]),a.entity.id);
   if(a.supersedes&&!get('SELECT id FROM facts WHERE id=? AND entity_id=? AND predicate=? AND NOT EXISTS(SELECT 1 FROM facts n WHERE n.supersedes=?)',a.supersedes,a.entity.id,a.predicate,a.supersedes))throw new Error('Correction must reference the current fact for this entity and predicate');
-  run('INSERT INTO facts VALUES(?,?,?,?,?,?,?,?)',a.id,a.entity.id,a.predicate,JSON.stringify(a.value),a.source,a.taskId||null,new Date().toISOString(),a.supersedes||null);event(a.taskId||null,'memory.fact',{id:a.id,entityId:a.entity.id,source:a.source,supersedes:a.supersedes||null});return {id:a.id};
+  run('INSERT INTO facts VALUES(?,?,?,?,?,?,?,?)',a.id,a.entity.id,a.predicate,JSON.stringify(a.value),a.source,a.taskId||null,new Date().toISOString(),a.supersedes||null);if(a.meta){if(a.replaceCurrent)run(`UPDATE memory_meta SET forgotten=1 WHERE scope=? AND COALESCE(owner,'')=COALESCE(?,'') AND fact_id IN (SELECT id FROM facts WHERE entity_id=? AND predicate=? AND id<>?)`,a.meta.scope,a.meta.owner,a.entity.id,a.predicate,a.id);run('INSERT INTO memory_meta(fact_id,scope,owner,revision,evidence,expires) VALUES(?,?,?,?,?,?)',a.id,a.meta.scope,a.meta.owner,a.meta.revision,a.meta.evidence,a.meta.expires);run('DELETE FROM bindings');}event(a.taskId||null,'memory.fact',{id:a.id,entityId:a.entity.id,source:a.source,supersedes:a.supersedes||null});return {id:a.id};
  }),
  config:a=>{const r=get('SELECT value FROM config WHERE key=?',a.key);return r?JSON.parse(r.value):null;},
  setConfig:a=>{run('INSERT OR REPLACE INTO config VALUES(?,?)',a.key,JSON.stringify(a.value));return true;},
  integrity:()=>get('PRAGMA quick_check'),
  close:()=>{db.close();return true;}
 };
-parentPort!.on('message',({id,op,args})=>{try{if(!ops[op])throw new Error('Unknown storage operation');parentPort!.postMessage({id,result:ops[op](args||{})});}catch(e:any){parentPort!.postMessage({id,error:e.message});}});
+installMemory(db,ops);
+parentPort!.on('message',({id,op,args})=>{try{if(!ops[op])throw new Error('Unknown storage operation');parentPort!.postMessage({id,result:ops[op](args||{})});}catch(e:any){parentPort!.postMessage({id,error:e.message,notDispatched:e.notDispatched===true});}});
 parentPort!.postMessage({ready:true});

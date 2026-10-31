@@ -6,7 +6,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const http=require('node:http');
-const {execFileSync}=require('node:child_process');
+const {execFileSync,spawn}=require('node:child_process');
 const {randomBytes}=require('node:crypto');
 const {chromium}=require('playwright');
 const {BrowserAdapter}=require('../dist/worker/brain/browser.cjs');
@@ -22,10 +22,10 @@ test('extension controls a background tab in an already-running disposable brows
  const host=path.join(tmp,'host.cmd'),manifest=path.join(tmp,'host.json');fs.writeFileSync(host,`@echo off\r\n"${process.execPath}" "${path.join(root,'dist','worker','brain','native-browser-host.cjs')}" "${data}" %*\r\n`);
  fs.writeFileSync(manifest,JSON.stringify({name:hostName,description:'Muon isolated test',path:host,type:'stdio',allowed_origins:[`chrome-extension://${MUON_EXTENSION_ID}/`]}));
  execFileSync('reg.exe',['ADD',key,'/ve','/t','REG_SZ','/d',manifest,'/f'],{stdio:'ignore',windowsHide:true});
- const adapter=new BrowserAdapter(data);await adapter.initializeBridge();let context;
+ let relaunched;const adapter=new BrowserAdapter(data,{connectionTimeoutMs:15000,discover:async()=>[{channel:process.env.MUON_TEST_BROWSER_FAMILY==='edge'?'msedge':'chrome',profile:'Default',name:'Fixture',userDataDir:path.join(tmp,'profile'),running:false,debuggable:false,cdpEndpoint:null,available:true}],launch:async(_channel,profile)=>{assert.equal(profile,'Default');relaunched=spawn(availableChromium(),['--headless=new','--no-first-run',`--user-data-dir=${path.join(tmp,'profile')}`,`--disable-extensions-except=${ext}`,`--load-extension=${ext}`,`--profile-directory=${profile}`,'about:blank'],{stdio:'ignore',windowsHide:true});await new Promise((resolve,reject)=>{relaunched.once('spawn',resolve);relaunched.once('error',reject);});}});await adapter.initializeBridge();let context;
  const server=http.createServer((req,res)=>{res.setHeader('content-type','text/html');if(req.url==='/work'){res.setHeader('set-cookie','muon_fixture=present; Path=/');res.end('<h1>Muon fixture</h1><label>Search <input aria-label="Search" onkeydown="if(event.key===\'Enter\')document.getElementById(\'key-result\').textContent=\'Enter received\'"></label><button onclick="document.getElementById(\'result\').textContent=document.querySelector(\'input\').value">Find</button><p id="result">Waiting</p><p id="key-result">No key</p>');}else res.end('<h1>Your other tab</h1>');});
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const base=`http://127.0.0.1:${server.address().port}`;
- t.after(async()=>{await adapter.shutdown().catch(()=>{});await context?.close().catch(()=>{});await new Promise(r=>server.close(r));try{execFileSync('reg.exe',['DELETE',key,'/f'],{stdio:'ignore',windowsHide:true});}catch{}try{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:8,retryDelay:250});}catch{}});
+ t.after(async()=>{await adapter.shutdown().catch(()=>{});await context?.close().catch(()=>{});if(relaunched&&relaunched.exitCode===null){relaunched.kill();await Promise.race([new Promise(r=>relaunched.once('exit',r)),new Promise(r=>setTimeout(r,3000))]);}await new Promise(r=>server.close(r));try{execFileSync('reg.exe',['DELETE',key,'/f'],{stdio:'ignore',windowsHide:true});}catch{}try{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:8,retryDelay:250});}catch{}});
  context=await chromium.launchPersistentContext(path.join(tmp,'profile'),{executablePath:availableChromium(),headless:process.env.MUON_TEST_HEADED!=='1',ignoreDefaultArgs:['--disable-extensions'],args:[`--disable-extensions-except=${ext}`,`--load-extension=${ext}`]});
  const work=await context.newPage();await work.goto(base+'/work');const user=await context.newPage();await user.goto(base+'/user');
  const popup=await context.newPage();await popup.goto(`chrome-extension://${MUON_EXTENSION_ID}/popup.html`);try{await waitFor(async()=>/Name and pair/.test(await popup.locator('#status').innerText()));}catch{throw new Error('Extension status: '+await popup.locator('#status').innerText());}
@@ -42,5 +42,6 @@ test('extension controls a background tab in an already-running disposable brows
  await adapter.close();assert.equal(await user.locator('h1').innerText(),'Your other tab');await adapter.connect('','chrome',signal,{mode:'existing',profileId:profile.id});await adapter.open(base+'/work',signal);
  const cancel=new AbortController();let stopped=false;adapter.onUserStop=()=>{stopped=true;cancel.abort();};const pending=adapter.run('await new Promise(resolve=>setTimeout(resolve,5000));return "late";',cancel.signal).catch(e=>e);await new Promise(r=>setTimeout(r,250));
  await popup.locator('#stop').click();await waitFor(()=>stopped);assert.match((await pending).message,/cancelled/);await assert.rejects(adapter.run('return 1;',signal),/stopped by the user/);assert.equal(await user.locator('h1').innerText(),'Your other tab');
- adapter.beginTask();await adapter.connect('','chrome',signal,{mode:'existing',profileId:profile.id});await context.close();context=null;await waitFor(()=>!adapter.bridge.has(profile.id));await assert.rejects(adapter.open(base+'/work',signal),/not connected/);
+ adapter.beginTask();await adapter.connect('','chrome',signal,{mode:'existing',profileId:profile.id});adapter.bridge.updateProfile(profile.id,'Fixture profile','Default');await context.close();context=null;await waitFor(()=>!adapter.bridge.has(profile.id));await assert.rejects(adapter.open(base+'/work',signal),/not connected/);
+ await adapter.close();const reopened=await adapter.connect('',profile.channel,signal,{mode:'existing',profileId:profile.id});assert.equal(reopened.profile.id,profile.id);assert.ok(relaunched&&relaunched.exitCode===null);const openedAgain=await adapter.open(base+'/work',signal);assert.equal(openedAgain.reused,false);assert.match((await adapter.observe({},signal)).text,/Muon fixture/);await adapter.close();assert.equal(relaunched.exitCode,null);
 });

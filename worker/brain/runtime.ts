@@ -3,10 +3,13 @@ import {Store} from './store';
 import {Retriever} from './retrieval';
 import {Planner} from './model';
 import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,validateQuestionAnswer,testPredicate,graphSlice} from './graph';
-export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>};
+export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>;request?:string};
 export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;execute:(args:any,context:ToolContext)=>Promise<any>};
-export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;}
+export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask():Promise<void>;cancel():Promise<void>;close():Promise<void>;confirmBrowserProfile?(origin:string,profileId:string):Promise<any>;}
 const terminal=new Set(['completed','cancelled']);
+// Older workers journaled browser.connect before checking whether a paired
+// profile was connected. This exact error arose before any page was touched.
+function knownPreDispatchBrowserFailure(task:Task){return task.pendingAction?.tool==='browser.connect'&&/^The .+ browser profile is not connected\. Open that profile and check the Muon extension\.$/.test(task.error||'');}
 const normalized=(s:string)=>s.trim(); // Preserve case and internal whitespace, including filenames.
 const stable=(value:any):any=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value;
 // Version keys so historic whitespace-collapsing bindings cannot match a distinct request.
@@ -39,7 +42,7 @@ export class Runtime {
  constructor(readonly store:Store,private retriever:Retriever,private planner:Planner,private tools:ToolHost,private emit:(event:string,data:any)=>void){}
  async initialize(){
   const tasks=await this.store.call<Task[]>('tasks');
-  for(const task of tasks)if(!terminal.has(task.status)){task.status='paused';task.error=task.pendingAction?'Interrupted after action dispatch. Inspect the actual effect before continuing.':'Task interrupted. Resume to refresh the environment.';task.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task,event:{kind:'task.recovered',data:{pendingAction:task.pendingAction}}});}
+  for(const task of tasks)if(!terminal.has(task.status)){const cleared=knownPreDispatchBrowserFailure(task);if(cleared){task.context.browserDeferredConnection={nodeId:task.pendingAction!.nodeId};task.pendingAction=null;}task.status='paused';task.error=task.pendingAction?'Interrupted after action dispatch. Inspect the actual effect before continuing.':'Task interrupted. Resume to refresh the environment.';task.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task,event:{kind:'task.recovered',data:{pendingAction:task.pendingAction,clearedPreDispatchBrowserFailure:cleared}}});}
   this.active=tasks.find(task=>!terminal.has(task.status))||null;
  }
  async list(){return this.store.call<Task[]>('tasks');}
@@ -47,7 +50,7 @@ export class Runtime {
  async slice(id:string){const t=await this.get(id);if(!t)throw new Error('Task not found');return graphSlice(t);}
  get isRunning(){return !!this.running||this.reservation;}
  get current(){return this.active;}
- private async save(kind='task.state',data:any={}){if(!this.active)return;this.active.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task:this.active,event:{kind,data}});this.emit('task',this.active);this.emit('status',{taskId:this.active.id,text:this.active.status==='completed'?'Completed and verified':this.active.status});}
+ private async save(kind='task.state',data:any={},memoryRecord?:any){if(!this.active)return;this.active.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task:this.active,event:{kind,data},memoryRecord});this.emit('task',this.active);this.emit('status',{taskId:this.active.id,text:this.active.status==='completed'?'Completed and verified':this.active.status});}
  private async timing(taskId:string,phase:string,start:number){await this.store.call('event',{taskId,kind:'planning.phase',data:{phase,latencyMs:Date.now()-start}});}
  private check(signal:AbortSignal){signal.throwIfAborted();if(!this.active)throw new Error('Task missing');}
  async submit(text:string,context:Record<string,any>={},fixture?:{procedure:Procedure;inputs:Record<string,any>}){
@@ -83,8 +86,8 @@ export class Runtime {
   if(!this.retriever.startIndexing)await this.retriever.index(p);
   await this.timing(taskId,'register',phase);
  }
- private scope(frame:Frame){return {inputs:frame.inputs,locals:frame.locals,context:this.active!.context};}
- private context(signal:AbortSignal):ToolContext{return {taskId:this.active!.id,signal,source:'agent',facts:this.active!.context,userAnswers:this.active!.context.userAnswers||{}};}
+ private scope(frame:Frame){return {evidence:frame.evidence||{},memory:this.active!.context.memoryValues||{},inputs:frame.inputs,locals:frame.locals,context:this.active!.context};}
+ private context(signal:AbortSignal):ToolContext{return {taskId:this.active!.id,signal,source:'agent',facts:this.active!.context,userAnswers:this.active!.context.userAnswers||{},request:this.active!.request};}
  private references(value:any):string[]{
   if(!value||typeof value!=='object')return [];if(Array.isArray(value))return value.flatMap(v=>this.references(v));
   return Object.entries(value).flatMap(([k,v])=>((k==='$ref'||k==='ref')&&typeof v==='string'&&v.startsWith('locals.'))?[v.split('.')[1]]:this.references(v));
@@ -116,6 +119,7 @@ export class Runtime {
    const evidence=frame.evidence?.[key];if(!evidence?.stale||preserveBaselines&&evidence.baseline)continue;if(seen.has(key))throw new Error('Circular observation dependency');seen.add(key);
    const source=frame.procedure.nodes.find(n=>n.id===evidence.nodeId);if(!source||!['observe','reason'].includes(source.kind))throw new Error(`Stale subprocedure output ${key}; inspect its current state before reuse`);
    await this.refresh(frame,source,signal,seen,preserveBaselines);this.check(signal);
+   for(const requirement of source.memoryRequirements||[]){const r=await this.store.call('memoryResolve',{...requirement,taskId:this.active!.id});if(r.status!=='resolved'||!accepts(requirement.outputType,r.value))throw Object.assign(new Error('A memory dependency changed; resolve '+requirement.predicate+' before continuing.'),{notDispatched:true});this.active!.context.memoryValues[requirement.name]=r.value;}
    if(source.kind==='observe')frame.locals[key]=await this.tools.run(source.tool,bind(source.args,this.scope(frame)),this.context(signal),true);
    else if(source.kind==='reason'){const result=await this.planner.reason(source.instruction,bind(source.context,this.scope(frame)),signal,this.active!.id);if(!accepts(source.outputType,result))throw new Error('Refreshed reasoning result has the wrong type');frame.locals[key]=result;}
    this.check(signal);evidence.observedStep=source.kind==='observe'?this.active!.steps:this.observedStep(frame,source);evidence.stale=false;evidence.baseline=false;seen.delete(key);await this.save('observation.refreshed',{nodeId:source.id,output:key});
@@ -129,6 +133,19 @@ export class Runtime {
    const count=(frame.visits[node.id]||0)+1;if(count>node.maxVisits)throw new Error(`Visit limit reached: ${node.label}`);frame.visits[node.id]=count;
    await this.save('node.started',{nodeId:node.id,kind:node.kind,label:node.label});
    try{
+    const memoryRevision=await this.store.call<number>('memoryRevision');
+    if(task.context.memoryRevision!==undefined&&task.context.memoryRevision!==memoryRevision){this.invalidate();for(const f of task.frames)for(const e of Object.values(f.evidence||{}))if(!e.baseline&&['reason','call'].includes(e.kind))e.stale=true;}
+    task.context.memoryRevision=memoryRevision;
+    task.context.memoryValues||={};
+    for(const requirement of node.memoryRequirements||[]){
+     const result=await this.store.call('memoryResolve',{...requirement,taskId:task.id});
+     if(result.status!=='resolved'||!accepts(requirement.outputType,result.value)){
+      task.context.memoryRequirement=requirement;
+      task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:requirement.question,outputType:requirement.outputType,options:[],kind:'memory'};
+      task.status='waiting';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);return;
+     }
+     task.context.memoryValues[requirement.name]=result.value;
+    }
     // A comparison's expected value and an action's prior inputs are historical evidence.
     // Refresh the actual side of verification, preserving pre-action snapshots in results.
     await this.refresh(frame,node.kind==='verify'?{$ref:node.condition.ref}:node,signal,new Set(),['return','reason','call','branch'].includes(node.kind));const scope=this.scope(frame);frame.evidence||={};frame.id||=randomUUID();
@@ -140,7 +157,7 @@ export class Runtime {
      const p=await this.store.call<Procedure>('procedure',{id:node.procedureId,version:node.version});if(!p)throw new Error('Pinned procedure is unavailable');if(task.frames.length>=16||task.frames.some(f=>f.procedure.id===p.id))throw new Error('Recursive/deep procedure call blocked');const inputs=bind(node.args,scope);validateBindings(p.inputs,inputs);const child=this.frame(p,inputs,node.entry||p.entry);child.callerOutput=node.output;child.callerNext=node.next;child.callerResultPath=node.resultPath;task.frames.push(child);
     }
     else if(node.kind==='learn'){await this.expand(frame,node,node.instruction,signal);}
-    else if(node.kind==='reason'){const value=await this.planner.reason(node.instruction,bind(node.context,scope),signal,task.id);this.check(signal);if(!accepts(node.outputType,value))throw new Error('Reasoning result has the wrong type');frame.locals[node.output]=value;frame.evidence[node.output]={nodeId:node.id,kind:'reason',observedStep:this.observedStep(frame,node.context)};frame.nodeId=node.next!;}
+    else if(node.kind==='reason'){const value=await this.planner.reason(node.instruction,{data:bind(node.context,scope),memory:await this.store.call('memoryFind',{query:task.request+' '+node.instruction,taskId:task.id,limit:40})},signal,task.id);this.check(signal);if(!accepts(node.outputType,value))throw new Error('Reasoning result has the wrong type');frame.locals[node.output]=value;frame.evidence[node.output]={nodeId:node.id,kind:'reason',observedStep:this.observedStep(frame,node.context)};frame.nodeId=node.next!;}
     else if(node.kind==='verify'){
      if(!node.condition.ref.startsWith('locals.'))throw new Error('Verify must use an observed result');
      const observed=this.observedStep(frame,{$ref:node.condition.ref}),outstanding=task.context.unverified||[];
@@ -163,7 +180,7 @@ export class Runtime {
      if(node.kind==='action')for(const condition of node.preconditions)if(!testPredicate(condition,scope))throw new Error('Action prerequisite is stale or missing');
      const args=bind(node.args,scope);
      if(node.kind==='action'){this.historical(frame,node.args);task.pendingAction={nodeId:node.id,tool:node.tool,args,at:new Date().toISOString()};await this.save('action.dispatched',task.pendingAction);}
-     const value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:scope,userAnswers:task.context.userAnswers||{}},node.kind==='observe');this.check(signal);
+     const value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:scope,userAnswers:task.context.userAnswers||{},request:task.request},node.kind==='observe');this.check(signal);
      frame.locals[node.output]=value;task.pendingAction=null;frame.nodeId=node.next!;
      frame.evidence[node.output]={nodeId:node.id,kind:node.kind,...(node.kind==='observe'?{observedStep:task.steps}:{})};
      if(node.kind==='action'&&value?.verified!==true)task.context.unverified=[...(task.context.unverified||[]),{nodeId:node.id,frameId:frame.id,step:task.steps,tool:node.tool}];
@@ -172,6 +189,17 @@ export class Runtime {
    }catch(e:any){
     if(signal.aborted)throw e;
     task.error=String(e.message||e);if(e.notDispatched)task.pendingAction=null;
+    if(e.code==='INPUT_REQUIRED'&&e.notDispatched){
+     task.context.inputBinding=e.memoryBinding;task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:e.message,outputType:'object',options:[],choices:e.choices,allowOther:false,kind:'memory'};
+     task.status='waiting';task.error=null;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',task.question.question);return;
+    }
+    if(e.code==='BROWSER_PROFILE_CHOICE'&&e.notDispatched&&Array.isArray(e.choices)&&e.choices.length){
+     task.context.browserChoice={origin:e.origin,nodeId:node.id,remember:e.remember!==false};task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:e.remember===false?e.message:`${e.message} I will remember your choice for this site.`,outputType:'string',options:[],choices:e.choices,allowOther:false,selection:'single',kind:'browser-profile'};task.status='waiting';task.error=null;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',task.question.question);return;
+    }
+    if(e.code==='BROWSER_PROFILE_SETUP'&&e.notDispatched){
+     task.context.browserSetupChoice={origin:e.origin,channel:e.channel,profile:e.profile};task.status='blocked';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('browser.setup.required',{nodeId:node.id,origin:e.origin,channel:e.channel});this.emit('reply',task.error);return;
+    }
+    if(e.code==='BROWSER_PROFILE_OFFLINE'&&e.notDispatched){task.status='blocked';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('browser.profile.offline',{nodeId:node.id,error:task.error});this.emit('reply',task.error);return;}
     // An uncertain write must be inspected before planning a replacement; never blindly repeat it.
     if(task.pendingAction){task.status='blocked';await this.save('action.uncertain',task.pendingAction);this.emit('reply',`${task.error}. The action may have occurred. Resume to inspect and repair.`);return;}
     // Replacing a failed predicate with a generated subprocedure can silently
@@ -210,8 +238,26 @@ export class Runtime {
   try{
   if(this.running)await this.running;if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');const t=this.active;if(!t||t.id!==taskId||t.status!=='waiting'||t.question?.id!==questionId)throw new Error('That question is no longer active');
   validateQuestionAnswer(t.question,value);
-  const f=t.frames[t.frames.length-1],n=f.procedure.nodes.find(x=>x.id===f.nodeId);if(n?.kind!=='ask')throw new Error('Question node changed');
-  f.locals[n.output]=value;f.evidence||={};f.evidence[n.output]={nodeId:n.id,kind:'ask'};t.context.userAnswers={...t.context.userAnswers,[n.output]:value};f.nodeId=n.next!;t.question=null;t.status='running';this.invalidate();await this.save('question.answered',{nodeId:n.id,value});if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
+  const f=t.frames[t.frames.length-1],n=f.procedure.nodes.find(x=>x.id===f.nodeId);
+  if(t.question.kind==='memory'){
+   if(t.context.inputBinding){const memoryRecord={...t.context.inputBinding,value,source:'user',taskId:t.id,evidence:{questionId,nodeId:f.nodeId},replaceCurrent:true};delete t.context.inputBinding;t.question=null;t.status='running';await this.save('question.answered',{questionId},memoryRecord);this.emit('question',null);this.launch(signal=>this.execute(signal));return t;}
+   const requirement=t.context.memoryRequirement;
+   const found=await this.store.call('memoryFind',{entityId:requirement.entityId,taskId:t.id});
+   const entity=found.entities.find((e:any)=>e.id===requirement.entityId);if(!entity)throw new Error('Resolve the memory entity before asking for its value');
+   const memoryRecord={entity,predicate:requirement.predicate,value,source:'user',taskId:t.id,evidence:{questionId,nodeId:f.nodeId},replaceCurrent:true};
+   delete t.context.memoryRequirement;t.question=null;t.status='running';await this.save('question.answered',{questionId},memoryRecord);this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
+  }
+  if(t.question.kind==='browser-profile'){
+   const choice=t.context.browserChoice;if(!choice||choice.nodeId!==f.nodeId||typeof value!=='string')throw new Error('That browser choice is no longer active.');
+   if(value.startsWith('setup:')){
+    const match=value.match(/^setup:(chrome|msedge):(.+)$/);if(!match)throw new Error('That browser profile choice is invalid.');const profile=decodeURIComponent(match[2]);
+    t.context.browserSetupChoice={origin:choice.origin,channel:match[1],profile};delete t.context.browserChoice;delete t.context.browserSelection;t.question=null;t.status='blocked';t.error='Pair the Muon extension in the chosen profile and identify it in Diagnostics, then resume this task.';await this.save('browser.setup.required',{nodeId:n?.id,origin:choice.origin,channel:match[1]});this.emit('question',null);this.emit('reply',t.error);return t;
+   }
+   if(choice.remember!==false){if(!this.tools.confirmBrowserProfile)throw new Error('Browser profile selection is unavailable.');await this.tools.confirmBrowserProfile(choice.origin,value);}if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');t.context.browserSelection={origin:choice.origin,profileId:value};delete t.context.browserSetupChoice;delete t.context.browserChoice;t.question=null;t.status='running';this.invalidate();await this.save('question.answered',{nodeId:n?.id,kind:'browser-profile'});this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
+  }
+  if(n?.kind!=='ask')throw new Error('Question node changed');
+  const memoryRecord=n.memoryBinding?{...n.memoryBinding,value,source:'user',taskId:t.id,evidence:{questionId,nodeId:n.id},replaceCurrent:true}:undefined;
+  f.locals[n.output]=value;f.evidence||={};f.evidence[n.output]={nodeId:n.id,kind:'ask'};t.context.userAnswers={...t.context.userAnswers,[n.output]:value};f.nodeId=n.next!;t.question=null;t.status='running';this.invalidate();await this.save('question.answered',{nodeId:n.id,value},memoryRecord);if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
   }finally{this.reservation=false;finish();this.creation=null;}
  }
  async pause(id:string,reason='Paused by you.'){
@@ -223,9 +269,14 @@ export class Runtime {
   try{
   if(this.running)throw new Error('A task is still running');if(this.active&&this.active.id!==id&&!terminal.has(this.active.status))throw new Error('Finish or cancel the current task first');
   const t=await this.get(id);if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');if(!t||!['paused','blocked','waiting'].includes(t.status))throw new Error('Task cannot be resumed');this.active=t;
-  this.invalidate();t.error=null;if(t.question){t.status='waiting';await this.save();this.emit('question',t.question);return t;}
+  this.invalidate();if(knownPreDispatchBrowserFailure(t)){t.context.browserDeferredConnection={nodeId:t.pendingAction!.nodeId};t.pendingAction=null;}t.error=null;if(t.question){t.status='waiting';await this.save();this.emit('question',t.question);return t;}
   t.status='running';await this.save('task.resumed');if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.launch(async signal=>{
    if(t.pendingAction){const pending=t.pendingAction;const observation=await this.tools.run('environment.observe',{}, {taskId:id,signal,source:'agent',facts:{},userAnswers:{}},true);t.context.recovery={pending,observation};const f=t.frames.at(-1)!;if(!f)throw new Error('Interrupted task has no execution frame');const n=f.procedure.nodes.find(x=>x.id===f.nodeId)!;await this.expand(f,n,'Inspect and reconcile the interrupted action using current state. Do not repeat an effect that already occurred. Ask the user if the outcome cannot be determined. Restore the original output binding shape.',signal);t.pendingAction=null;}
+   if(t.context.browserDeferredConnection){
+    const f=t.frames.at(-1),node=f?.procedure.nodes.find(x=>x.id===f.nodeId),deferred=t.context.browserDeferredConnection;
+    if(!f||!node||node.id!==deferred.nodeId||node.kind!=='action'||node.tool!=='browser.connect')throw new Error('The interrupted browser connection changed; inspect the task before continuing.');
+    f.locals[node.output]={connected:false,deferred:true,verified:true};f.evidence||={};f.evidence[node.output]={nodeId:node.id,kind:'action'};f.nodeId=node.next!;delete t.context.browserDeferredConnection;await this.save('browser.connection.deferred',{nodeId:node.id});
+   }
    if(!t.frames.length){const candidates=await this.retriever.search(t.request),p=await this.planner.plan(t,candidates,this.tools.catalog(),signal);this.check(signal);await this.register(p.procedure,t.id);validateBindings(p.procedure.inputs,p.inputs);t.context.initial={procedureId:p.procedure.id,version:p.procedure.version,inputs:p.inputs};t.frames=[this.frame(p.procedure,p.inputs)];}
    // Refresh only the observations needed by the continuation; never replay effects.
    for(const f of t.frames)f.visits[f.nodeId]=0;

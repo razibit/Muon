@@ -211,11 +211,12 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'getGraphSlice':return brain.slice(a.taskId);
  case 'listProcedures':return store.call('procedures');
  case 'getMemory':return store.call('memory');
- case 'correctMemory':if(brain.isRunning)throw new Error('Pause the current task before correcting memory');return store.call('remember',{...a,id:randomUUID(),source:'user',taskId:brain.current?.id||null});
- case 'browserBridgeStatus':return {profiles:await tools.browser.listProfiles(),extensionPath:path.join(root,'browser-extension')};
+ case 'forgetMemory':return store.call('memoryForget',a);
+ case 'correctMemory':return store.call('remember',{...a,id:randomUUID(),source:'user',taskId:brain.current?.id||null});
+ case 'browserBridgeStatus':return {profiles:await tools.browser.listProfiles(),associations:await tools.browserCoordinator.associations(),extensionPath:path.join(root,'browser-extension')};
  case 'setupBrowserBridge':return installBrowserHost(root,dataDir);
- case 'mapBrowserProfile':{if(!tools.browser.bridge)throw new Error('Browser bridge unavailable');const legacy=String(a.legacyProfile||'');if(legacy&&!/^(Default|Profile \d+)$/.test(legacy))throw new Error('Choose an installed profile.');return tools.browser.bridge.updateProfile(String(a.id||''),String(a.label||''),legacy);}
- case 'configureBrowser':{if(brain.isRunning)throw new Error('Pause the current task first');const mode=a.mode||'auto';if(!['chrome','msedge'].includes(a.channel))throw new Error('Use Chrome or Edge');if(!['auto','existing','fresh','extension','cdp'].includes(mode))throw new Error('Choose a supported browser mode');if(a.profile&&!/^(Default|Profile \d+)$/.test(a.profile))throw new Error('Choose an installed legacy profile');if(a.profileId&&!/^[0-9a-f-]{36}$/.test(a.profileId))throw new Error('Choose a paired browser profile');if(a.profileId&&!tools.browser.bridge?.list().some(p=>p.id===a.profileId))throw new Error('That browser profile is not paired');if(a.cdpEndpoint){const u=new URL(a.cdpEndpoint);if(u.protocol!=='http:'||!['127.0.0.1','localhost'].includes(u.hostname))throw new Error('Debugging endpoint must be local, such as http://127.0.0.1:9222');}await tools.browser.close();return store.call('setConfig',{key:'browser',value:{profile:a.profileId?'':a.profile||'',profileId:a.profileId||'',channel:a.channel,mode,cdpEndpoint:a.cdpEndpoint||''}});}
+ case 'mapBrowserProfile':{if(!tools.browser.bridge)throw new Error('Browser bridge unavailable');const id=String(a.id||''),legacy=String(a.legacyProfile||''),pair=tools.browser.bridge.list().find(p=>p.id===id);if(!pair)throw new Error('That browser profile is not paired.');if(legacy&&!(await tools.browser.listProfiles()).some(p=>p.channel===pair.channel&&p.profile===legacy))throw new Error('Choose an installed profile.');return tools.browser.bridge.updateProfile(id,String(a.label||''),legacy);}
+ case 'mapBrowserSite':case 'forgetBrowserSite':case 'configureBrowser':throw new Error('Browser configuration has been replaced by shared Memory and Diagnostics.');
  case 'configureServices':{if(!Array.isArray(a.services))throw new Error('Expected service list');for(const s of a.services){if(!s.id||!s.documentationUrl||!['http:','https:'].includes(new URL(s.baseUrl).protocol)||!Array.isArray(s.methods))throw new Error('Every API needs ID, base URL, documentation URL and methods');}return store.call('setConfig',{key:'services',value:a.services});}
  case 'getServices':return store.call('config',{key:'services'});
  case 'fixtureSubmit':if(process.env.AGENT_TEST!=='1')throw new Error('Fixture operation is disabled');return brain.submit(a.text||'Fixture task',a.context||{},{procedure:validateGraph(a.procedure),inputs:a.inputs||{}});
@@ -241,6 +242,7 @@ async function dispatch(op:string,a:any={}){switch(op){
 async function main(){
  store=new Store(path.join(dataDir,'brain.sqlite'));await store.ready;
  tools=new Tools(root,dataDir,store,nativeCall,cancelNative,fn=>{takeover=fn;});
+ if(process.env.AGENT_TEST!=='1'&&!process.env.MUON_TEST_USER_DATA)await installBrowserHost(root,dataDir).catch((e:any)=>emit('warning','Browser connection helper needs repair: '+e.message));
  await tools.browser.initializeBridge();
  let planner:Planner=new MetaPlanner(metaTransport(store),store);
  if(process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_MODEL!=='live')planner={plan:async(task,_c,_t,signal)=>{if(process.env.AGENT_TEST_MODEL==='delayed'&&task.request==='delayed test task')await new Promise<void>((resolve,reject)=>{const timer=setTimeout(resolve,5000);signal.addEventListener('abort',()=>{clearTimeout(timer);reject(new Error('Cancelled'));},{once:true});});return {procedure:validateGraph({id:randomUUID(),version:1,title:'Fixture response',description:'Fixture only, no action performed',inputs:[],outputs:[],entry:'done',nodes:[{id:'done',kind:'return',label:'Reply',values:{},summary:'Test reply'}],origin:'fixture'}),inputs:{}};},reason:async()=>({})};

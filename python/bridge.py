@@ -63,6 +63,21 @@ def desktop_handle(op,a):
   windows=[]
   win32gui.EnumWindows(lambda h,_:windows.append(window_info(h)) if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h) else None,None)
   return windows
+ if op=='browsers':
+  import winreg
+  found=[]
+  for hive in [winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE]:
+   for access in [winreg.KEY_READ|winreg.KEY_WOW64_64KEY,winreg.KEY_READ|winreg.KEY_WOW64_32KEY]:
+    try:
+     with winreg.OpenKey(hive,r'SOFTWARE\Clients\StartMenuInternet',0,access) as parent:
+      for i in range(winreg.QueryInfoKey(parent)[0]):
+       name=winreg.EnumKey(parent,i)
+       try:
+        with winreg.OpenKey(parent,name+r'\shell\open\command') as entry: command=winreg.QueryValue(entry,None)
+        found.append({'name':name,'launchCommand':command,'access':'visible-window','profileIdentity':'requires inspection'})
+       except OSError: pass
+    except OSError: pass
+  return {'browsers':list({x['launchCommand']:x for x in found}.values())}
  if op=='apps':
   import winreg
   query=str(a.get('query','')).lower(); found=[]
@@ -185,7 +200,7 @@ def desktop_handle(op,a):
 
 def handle(op, a):
  if op=='ping': return {'ok':True}
- if op in ['watch','windows','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost']: return desktop_handle(op,a)
+ if op in ['watch','windows','browsers','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost']: return desktop_handle(op,a)
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
  if op=='voices':

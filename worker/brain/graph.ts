@@ -5,7 +5,9 @@ export type ValueType = z.infer<typeof valueType>;
 const name = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,79}$/);
 const port = z.object({name, type:valueType, description:z.string().max(500)}).strict();
 export const predicateSchema = z.object({ref:z.string(), op:z.enum(['equals','contains','exists','truthy','greater']), value:z.unknown().optional()}).strict();
-const base = {id:name, label:z.string().min(1).max(300), next:name.optional(), maxVisits:z.number().int().min(1).max(100).default(1)};
+const memoryBinding=z.object({entity:z.object({id:z.string(),type:z.string(),name:z.string(),aliases:z.array(z.string())}),predicate:z.string(),scope:z.enum(["user","device","task"]).default("user")});
+const requirement=z.object({name,entityId:z.string(),predicate:z.string(),question:z.string(),outputType:valueType});
+const base = {memoryRequirements:z.array(requirement).optional(),id:name, label:z.string().min(1).max(300), next:name.optional(), maxVisits:z.number().int().min(1).max(100).default(1)};
 const choiceSchema=z.object({label:z.string().min(1).max(300),value:z.union([z.string(),z.number().finite(),z.boolean(),z.null(),z.array(z.unknown()),z.record(z.unknown())])}).strict();
 export const nodeSchema = z.discriminatedUnion('kind',[
  z.object({...base,kind:z.literal('observe'),tool:z.string(),args:z.record(z.unknown()),output:name}).strict(),
@@ -14,7 +16,7 @@ export const nodeSchema = z.discriminatedUnion('kind',[
  z.object({...base,kind:z.literal('call'),procedureId:z.string(),version:z.number().int().positive(),entry:name.optional(),args:z.record(z.unknown()),output:name,resultPath:z.string().optional()}).strict(),
  z.object({...base,kind:z.literal('reason'),instruction:z.string().min(1).max(4000),context:z.unknown(),output:name,outputType:valueType}).strict(),
  z.object({...base,kind:z.literal('learn'),instruction:z.string().min(1).max(4000),output:name}).strict(),
- z.object({...base,kind:z.literal('ask'),question:z.string().min(1).max(1000),output:name,outputType:valueType,options:z.array(z.string()).max(10).default([]),choices:z.array(choiceSchema).max(10).optional(),allowOther:z.boolean().optional(),selection:z.enum(['single','multiple']).optional(),inputSchema:z.record(z.unknown()).optional(),inputHint:z.enum(['text','multiline','file','folder']).optional()}).strict(),
+ z.object({...base,kind:z.literal('ask'),memoryBinding:memoryBinding.optional(),question:z.string().min(1).max(1000),output:name,outputType:valueType,options:z.array(z.string()).max(10).default([]),choices:z.array(choiceSchema).max(10).optional(),allowOther:z.boolean().optional(),selection:z.enum(['single','multiple']).optional(),inputSchema:z.record(z.unknown()).optional(),inputHint:z.enum(['text','multiline','file','folder']).optional()}).strict(),
  z.object({...base,kind:z.literal('verify'),condition:predicateSchema,message:z.string().max(500)}).strict(),
  z.object({...base,kind:z.literal('return'),values:z.record(z.unknown()),summary:z.string().max(1000)}).strict()
 ]);
@@ -162,7 +164,7 @@ export function validateGraph(raw:unknown,lookup?:(id:string,version:number)=>Pr
 export type Evidence={nodeId:string;kind:'observe'|'reason'|'call'|'action'|'ask';observedStep?:number;stale?:boolean;baseline?:boolean};
 export type Frame={id?:string;procedure:Procedure;nodeId:string;inputs:Record<string,any>;locals:Record<string,any>;visits:Record<string,number>;evidence?:Record<string,Evidence>;callerOutput?:string;callerNext?:string;callerResultPath?:string};
 export type TaskStatus='planning'|'running'|'waiting'|'paused'|'blocked'|'completed'|'cancelled';
-export type Question={id:string;taskId:string;nodeId:string;question:string;outputType:ValueType;options:string[];kind:'input'|'recovery';choices?:{label:string;value:unknown}[];allowOther?:boolean;selection?:'single'|'multiple';inputSchema?:Record<string,unknown>;inputHint?:'text'|'multiline'|'file'|'folder'};
+export type Question={id:string;taskId:string;nodeId:string;question:string;outputType:ValueType;options:string[];kind:'input'|'recovery'|'browser-profile'|'memory';choices?:{label:string;value:unknown}[];allowOther?:boolean;selection?:'single'|'multiple';inputSchema?:Record<string,unknown>;inputHint?:'text'|'multiline'|'file'|'folder'};
 export type Task={id:string;request:string;status:TaskStatus;createdAt:string;updatedAt:string;frames:Frame[];question:Question|null;result:any;error:string|null;steps:number;repairs:number;pendingAction:{nodeId:string;tool:string;args:any;at:string}|null;planRevision:number;context:Record<string,any>;timings:Record<string,number>};
 
 export function graphSlice(task:Task){return task.frames.map((f,depth)=>({depth,procedureId:f.procedure.id,version:f.procedure.version,title:f.procedure.title,current:f.nodeId,nodes:f.procedure.nodes,visits:f.visits}));}
