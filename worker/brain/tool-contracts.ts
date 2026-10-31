@@ -15,8 +15,14 @@ export function toolSchemas(name:string,parameters:Record<string,string>){
  const outputs:Record<string,Record<string,any>>={
   'environment.folders':{folders:{type:'object'}},'apps.find':{apps:{type:'array'}},
   'apps.inspect':{target:{type:'string'},matched:{type:'boolean'},windows:{type:'array'}},
+  'windows.inspect':{handle:{type:'number'},pid:{type:'number'},title:{type:'string'},bounds:{type:'array'},controls:{type:'array'},observedAt:{type:'number'}},
+  'windows.monitors':{monitors:{type:'array'},observedAt:{type:'number'}},
+  'windows.readControl':{handle:{type:'number'},pid:{type:'number'},name:{type:'string'},controlType:{type:'string'},value:{type:'string'},enabled:{type:'boolean'},observedAt:{type:'number'}},
   'files.list':{files:{type:'array'},entries:{type:'array'}},'files.inspect':{path:{type:'string'},exists:{type:'boolean'},isFile:{type:'boolean'}},
   'files.create':{path:{type:'string'},created:{type:'boolean'}},'data.transform':{value:{}},
+  'browser.media':{url:{type:'string'},title:{type:'string'},channel:{type:'string'},videoId:{type:'string'},present:{type:'boolean'},muted:{anyOf:[{type:'boolean'},{type:'null'}]},paused:{type:'boolean'},currentTime:{type:'number'},readyState:{type:'number'},error:{anyOf:[{type:'number'},{type:'null'}]},adPlaying:{anyOf:[{type:'boolean'},{type:'null'}]},advancedBy:{type:'number'},playing:{type:'boolean'},observedAt:{type:'number'}},
  };
- const fields=outputs[name];return {inputSchema,outputSchema:fields?{type:'object',properties:fields,required:Object.keys(fields)}:{},operations:[name],observation:name,dispatchStatus:['not_dispatched','applied','unknown']};
+ const fields=outputs[name];
+ const outputSchema=name==='files.inspect'?{type:'object',properties:{...fields,size:{type:'number'},mtime:{type:'number'},text:{type:'string'}},required:['path','exists','isFile']}:fields?{type:'object',properties:fields,required:Object.keys(fields)}:{};
+ return {inputSchema,outputSchema,operations:[name],observation:name,dispatchStatus:['not_dispatched','applied','unknown']};
 }

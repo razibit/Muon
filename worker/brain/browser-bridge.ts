@@ -51,6 +51,7 @@ export class BrowserBridge {
   if(m?.type==='response'&&typeof m.id==='string'){const p=this.pending.get(m.id);if(!p||p.connection!==c)return;this.pending.delete(m.id);clearTimeout(p.timer);p.cleanup();m.error?p.reject(Object.assign(new Error(String(m.error)),{notDispatched:!!m.notDispatched})):p.resolve(m.result);}
  }
  list(){return this.pairs.map(p=>({...p,connected:!!this.profiles.get(p.id)}));}
+ health(){const active=[...this.connections].filter(c=>!c.socket.destroyed);return {hosts:active.length,authenticated:active.filter(c=>c.authenticated).length,identified:active.filter(c=>!!c.profileId).length,paired:active.filter(c=>!!c.profileId&&this.pairs.some(p=>p.id===c.profileId)).length};}
  has(id:string){return this.pairs.some(p=>p.id===id)&&!!this.profiles.get(id);}
  updateProfile(id:string,label:string,legacyProfile=''){const pair=this.pairs.find(p=>p.id===id);if(!pair)throw new Error('That browser profile is not paired.');if(!label.trim())throw new Error('Enter a profile name.');if(legacyProfile&&this.pairs.some(p=>p.id!==id&&p.channel===pair.channel&&p.legacyProfile===legacyProfile))throw new Error('That older profile is already linked to another paired profile.');pair.label=label.trim().slice(0,80);pair.legacyProfile=legacyProfile||undefined;this.savePairs();return {...pair,connected:this.has(id)};}
  async request(id:string,method:string,params:any={},signal?:AbortSignal,timeoutMs=45000):Promise<any>{

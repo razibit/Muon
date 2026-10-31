@@ -4,7 +4,10 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 fs.mkdirSync(path.dirname(workerData.file),{recursive:true});
+const existingBrain=fs.existsSync(workerData.file)&&fs.statSync(workerData.file).size>0;
 const db=new DatabaseSync(workerData.file);
+// Do not initialize schemas or write recovery state into a damaged brain.
+if(existingBrain){const check=db.prepare('PRAGMA quick_check(1)').get() as any;const result=String(check?.quick_check||'');if(result!=='ok'){db.close();throw new Error('Brain database integrity check failed; the existing file was preserved.');}}
 db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY); INSERT OR IGNORE INTO schema_version VALUES(1);
  CREATE TABLE IF NOT EXISTS procedures(id TEXT,version INTEGER,title TEXT,description TEXT,status TEXT,content TEXT,successes INTEGER DEFAULT 0,PRIMARY KEY(id,version));
@@ -35,6 +38,41 @@ if(!get('SELECT version FROM schema_version WHERE version=2')){
    INSERT INTO schema_version VALUES(2);`);
  });
 }
+if(!get('SELECT version FROM schema_version WHERE version=3')){
+ // Make a consistent backup before changing an existing brain, including its WAL.
+ if(get('SELECT COUNT(*) AS n FROM tasks').n>0){const backup=workerData.file+'.before-training-v3.'+Date.now()+'.sqlite';db.prepare('VACUUM INTO ?').run(backup);}
+ transaction(()=>db.exec(`CREATE TABLE IF NOT EXISTS training_runs(run_id TEXT NOT NULL,task_id TEXT PRIMARY KEY,lesson_id TEXT NOT NULL,created TEXT NOT NULL,content TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS training_lesson ON training_runs(lesson_id,created);
+  CREATE TABLE IF NOT EXISTS training_assessments(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,created TEXT NOT NULL,content TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS training_assessment_task ON training_assessments(task_id,created);
+  INSERT INTO schema_version VALUES(3);`));
+}
+if(!get('SELECT version FROM schema_version WHERE version=4')){
+ if(get('SELECT COUNT(*) AS n FROM tasks').n>0){const backup=workerData.file+'.before-training-evidence-v4.'+Date.now()+'.sqlite';db.prepare('VACUUM INTO ?').run(backup);}
+ transaction(()=>db.exec(`CREATE TABLE IF NOT EXISTS training_evidence(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,created TEXT NOT NULL,tool TEXT NOT NULL,content TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS training_evidence_task ON training_evidence(task_id,created);
+  INSERT INTO schema_version VALUES(4);`));
+}
+if(!get('SELECT version FROM schema_version WHERE version=5')){
+ // Older visual exercises used real windows but test-only fixtures. Preserve
+ // the prior records and bindings while preventing fixture-only verification
+ // from being used as proof of an ordinary live capability.
+ if(get('SELECT COUNT(*) AS n FROM tasks').n>0){const backup=workerData.file+'.before-fixture-provenance-v5.'+Date.now()+'.sqlite';db.prepare('VACUUM INTO ?').run(backup);}
+ transaction(()=>{
+  db.exec('CREATE TABLE IF NOT EXISTS fixture_quarantine(task_id TEXT NOT NULL,procedure_id TEXT NOT NULL,version INTEGER NOT NULL,previous_status TEXT NOT NULL,previous_content TEXT NOT NULL,migrated TEXT NOT NULL,PRIMARY KEY(procedure_id,version))');
+  const runs=all("SELECT task_id,content FROM training_runs WHERE lesson_id IN ('lesson-06','lesson-07')");
+  for(const item of runs){if(!JSON.parse(item.content).visualFixture)continue;
+   for(const row of all("SELECT content FROM events WHERE task_id=? AND kind='graph.revision'",item.task_id)){
+    const revision=JSON.parse(row.content),p=get('SELECT status,content FROM procedures WHERE id=? AND version=?',revision.id,revision.version);if(!p)continue;
+    const elsewhere=all("SELECT task_id FROM events WHERE kind='graph.verified' AND task_id<>? AND json_extract(content,'$.id')=? AND json_extract(content,'$.version')=?",item.task_id,revision.id,revision.version).some(other=>{const otherRun=get('SELECT content FROM training_runs WHERE task_id=?',other.task_id);if(!otherRun)return true;const training=JSON.parse(otherRun.content);return training.environment==='live'&&!training.visualFixture;});if(elsewhere)continue;
+    const procedure=JSON.parse(p.content);if(procedure.trainingEnvironment==='fixture')continue;
+    run('INSERT OR IGNORE INTO fixture_quarantine VALUES(?,?,?,?,?,?)',item.task_id,revision.id,revision.version,p.status,p.content,new Date().toISOString());
+    procedure.trainingEnvironment='fixture';procedure.status=p.status==='verified'?'candidate':p.status;run('UPDATE procedures SET status=?,content=? WHERE id=? AND version=?',procedure.status,JSON.stringify(procedure),revision.id,revision.version);
+   }
+  }
+  run('INSERT INTO schema_version VALUES(5)');
+ });
+}
 const ops:Record<string,(a:any)=>any>={
  saveTask:a=>transaction(()=>{if(a.event?.kind==='action.dispatched'&&a.task.context?.memoryRevision!==undefined&&a.task.context.memoryRevision!==ops.memoryRevision({}))throw Object.assign(new Error('Memory changed before action dispatch; resolve inputs again.'),{notDispatched:true});if(a.memoryRecord)ops.remember(a.memoryRecord);run('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated=excluded.updated,content=excluded.content',a.task.id,a.task.status,a.task.updatedAt,JSON.stringify(a.task,(key,value)=>key==='imageDataUrl'?undefined:value));if(a.event)event(a.task.id,a.event.kind,a.event.data);return a.task;}),
  task:a=>{const r=get('SELECT content FROM tasks WHERE id=?',a.id);return r?JSON.parse(r.content):null;},
@@ -48,13 +86,20 @@ const ops:Record<string,(a:any)=>any>={
  recordTaskReport:a=>transaction(()=>{if(!Array.isArray(a.taskIds)||typeof a.source!=='string'||a.classification!=='blocked-before-cancellation')throw new Error('Invalid task report');let recorded=0;for(const id of a.taskIds){if(get('SELECT status FROM tasks WHERE id=?',id)?.status!=='cancelled')continue;recorded+=Number(run('INSERT OR IGNORE INTO task_reports VALUES(?,?,?)',id,a.source,a.classification).changes);}return {recorded};}),
  event:a=>{event(a.taskId||null,a.kind,a.data);return true;},
  events:a=>all('SELECT * FROM events WHERE task_id=? ORDER BY seq DESC LIMIT 300',a.taskId).reverse().map(r=>({...r,content:JSON.parse(r.content)})),
+ eventsPage:a=>{const after=Number(a.after||0),limit=Math.min(1000,Math.max(1,Number(a.limit)||200));if(!Number.isSafeInteger(after)||after<0)throw new Error('Invalid event cursor');const rows=all('SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?',a.taskId,after,limit+1);const more=rows.length>limit,events=rows.slice(0,limit).map(r=>({...r,content:JSON.parse(r.content)}));return {events,nextCursor:events.at(-1)?.seq||after,hasMore:more};},
+ trainingRun:a=>{run('INSERT INTO training_runs VALUES(?,?,?,?,?)',a.runId,a.taskId,a.lessonId,new Date().toISOString(),JSON.stringify(a.content||{}));return true;},
+ trainingAssessments:a=>all('SELECT content FROM training_assessments WHERE task_id=? ORDER BY rowid',a.taskId).map(r=>JSON.parse(r.content)),
+ trainingEvidence:a=>{run('INSERT INTO training_evidence VALUES(?,?,?,?,?)',a.id,a.taskId,a.created,a.tool,JSON.stringify(a.content));event(a.taskId,'training.evidence',{id:a.id,tool:a.tool,created:a.created});return true;},
+ trainingEvidenceGet:a=>{const row=get('SELECT * FROM training_evidence WHERE id=? AND task_id=?',a.id,a.taskId);return row?{...row,content:JSON.parse(row.content)}:null;},
+ trainingAssessment:a=>{run('INSERT INTO training_assessments VALUES(?,?,?,?)',a.assessment.id,a.taskId,new Date().toISOString(),JSON.stringify(a.assessment));event(a.taskId,'training.assessed',a.assessment);return true;},
+ finishTraining:a=>transaction(()=>{for(const p of a.procedures)ops.promote({id:p.id,version:p.version,taskId:a.task.id});if(a.binding)ops.saveBinding(a.binding);ops.trainingAssessment({taskId:a.task.id,assessment:a.assessment});ops.saveTask({task:a.task,event:{kind:'task.completed',data:a.task.result}});return true;}),
  procedure:a=>{const r=get('SELECT content FROM procedures WHERE id=? AND version=?',a.id,a.version);return r?JSON.parse(r.content):null;},
  procedures:()=>all('SELECT content,successes FROM procedures ORDER BY rowid DESC LIMIT 10000').map(r=>({...JSON.parse(r.content),successes:r.successes})),
- catalog:()=>all('SELECT id,version,title,description,status,successes FROM procedures ORDER BY rowid DESC'),
+ catalog:()=>all("SELECT id,version,title,description,status,successes,json_extract(content,'$.trainingEnvironment') AS trainingEnvironment FROM procedures ORDER BY rowid DESC"),
  latestVersion:a=>get('SELECT COALESCE(MAX(version),0) AS version FROM procedures WHERE id=?',a.id).version,
  candidates:a=>(a.keys as string[]).slice(0,8).flatMap(key=>{const separator=key.lastIndexOf('@'),row=get('SELECT content FROM procedures WHERE id=? AND version=?',key.slice(0,separator),Number(key.slice(separator+1)));return row?[JSON.parse(row.content)]:[];}),
  saveProcedure:a=>transaction(()=>{const p=a.procedure;run('INSERT INTO procedures(id,version,title,description,status,content) VALUES(?,?,?,?,?,?)',p.id,p.version,p.title,p.description,p.status,JSON.stringify(p));run('INSERT INTO procedure_search(key,text) VALUES(?,?)',`${p.id}@${p.version}`,p.title+' '+p.description);run('INSERT OR IGNORE INTO pending_vectors(key) VALUES(?)',`${p.id}@${p.version}`);event(a.taskId||null,'graph.revision',{id:p.id,version:p.version,evidence:a.evidence||[]});return p;}),
- promote:a=>transaction(()=>{const row=get('SELECT content FROM procedures WHERE id=? AND version=?',a.id,a.version);if(!row)return null;const p=JSON.parse(row.content);p.status='verified';run('UPDATE procedures SET status=?,content=?,successes=successes+1 WHERE id=? AND version=?','verified',JSON.stringify(p),a.id,a.version);event(a.taskId,'graph.verified',{id:a.id,version:a.version});return p;}),
+ promote:a=>transaction(()=>{const row=get('SELECT content FROM procedures WHERE id=? AND version=?',a.id,a.version);if(!row)return null;const p=JSON.parse(row.content);if(p.trainingEnvironment==='fixture')throw new Error('Fixture training cannot establish a live verified procedure');p.status='verified';run('UPDATE procedures SET status=?,content=?,successes=successes+1 WHERE id=? AND version=?','verified',JSON.stringify(p),a.id,a.version);event(a.taskId,'graph.verified',{id:a.id,version:a.version});return p;}),
  search:a=>{const words=String(a.query).match(/[\p{L}\p{N}_-]+/gu)||[];if(!words.length)return [];return all('SELECT key FROM procedure_search WHERE procedure_search MATCH ? ORDER BY rank,rowid DESC LIMIT 30',words.slice(0,30).map(w=>'"'+w+'"').join(' OR ')).map(r=>r.key);},
  vectors:()=>all('SELECT * FROM vectors').map(r=>({...r,vector:JSON.parse(r.vector)})),
  pendingVectors:()=>all('SELECT key FROM pending_vectors ORDER BY rowid LIMIT 100').map(r=>r.key),

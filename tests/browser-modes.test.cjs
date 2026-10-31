@@ -11,7 +11,7 @@ const {
 } = require('../dist/worker/brain/browser.cjs');
 
 async function localPage(t) {
-  const server = http.createServer((_, res) => res.end('<h1>Muon mode check</h1><label>Search<input aria-label="Search"></label>'));
+  const server = http.createServer((_, res) => res.end('<h1>Muon mode check</h1><label>Search<input aria-label="Search" value="initial"></label><button disabled>Unavailable</button>'));
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise(r => server.close(r)));
   return `http://127.0.0.1:${server.address().port}/`;
@@ -45,6 +45,10 @@ test('fresh mode opens a clean browser with no profile and no extension', async 
   assert.equal(connected.session, 'fresh:chromium');
   await adapter.navigate(url, AbortSignal.timeout(30000));
   assert.match((await adapter.observe({}, AbortSignal.timeout(30000))).text, /Muon mode check/);
+  const input=await adapter.element({role:'textbox',name:'Search'},AbortSignal.timeout(30000));assert.equal(input.value,'initial');assert.equal(input.disabled,false);assert.ok(input.bounds.width>0);assert.equal(input.url,url);
+  assert.equal((await adapter.element({role:'button',name:'Unavailable'},AbortSignal.timeout(30000))).disabled,true);
+  await assert.rejects(adapter.element({role:'button',name:'Missing'},AbortSignal.timeout(30000)),/Target missing or ambiguous/);
+  const media=await adapter.media({sampleMs:1000},AbortSignal.timeout(30000));assert.equal(media.present,false);assert.equal(media.playing,false);assert.equal(media.adPlaying,null);
   assert.doesNotMatch((await adapter.run('return navigator.userAgent;', AbortSignal.timeout(30000))).value, /Edg\//);
   await adapter.run('document.cookie="fixture=present; path=/"; return document.cookie;', AbortSignal.timeout(30000));
   await adapter.finishTask();assert.equal(adapter.connected,false);

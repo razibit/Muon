@@ -14,6 +14,101 @@ import {accepts,valueType,ValueType,readRef} from './graph';
 import {validateValue} from './contracts';
 import {toolSchemas} from './tool-contracts';
 
+// The live messaging lesson is strictly a self-chat draft. In particular,
+// generic scripts, key presses, pointer input and APIs cannot bypass it.
+export async function guardMessagingTraining(name:string,args:any,context:ToolContext,browser:Pick<BrowserAdapter,'observe'>,effect:'read'|'write'){
+ const training=context.facts?.context?.training;if(!training||training.lessonId!=='lesson-10'||effect!=='write')return;
+ if(training.environment==='fixture'){
+  const reject=()=>{throw Object.assign(new Error('This exercise permits actions only inside its isolated local messaging fixture.'),{notDispatched:true});};
+  if(name==='browser.connect'&&args.mode==='fresh'&&!args.profile&&!args.profileId&&!args.cdpEndpoint)return;
+  if(name==='browser.open'&&args.url===training.fixtureUrl&&args.requireExisting===false&&!args.profileId)return;
+  if(name!=='browser.act')return reject();
+  const page=await browser.observe({},context.signal);if(page.url!==training.fixtureUrl)return reject();
+  const role=String(args.role||'').toLowerCase(),label=String(args.name||'').trim(),action=String(args.action||'');
+  if(action==='click'&&role==='button'&&label==='Message yourself')return;
+  const self=String(page.snapshot||'').split('\n').some(line=>/^\s*- heading "Message yourself"(?:\s|$)/.test(line));
+  if(self&&action==='fill'&&role==='textbox'&&label==='Message'&&args.value===training.fixtureMessage)return;
+  if(self&&action==='click'&&role==='button'&&label==='Send')return;
+  return reject();
+ }
+ if(training.environment!=='live')return;
+ const reject=()=>{throw Object.assign(new Error('This training lesson permits only an unsent WhatsApp self-chat draft.'),{notDispatched:true});};
+ if(['browser.connect','browser.select'].includes(name))return;
+ if(['browser.open','browser.navigate'].includes(name)){try{const u=new URL(String(args.url));if(u.protocol==='https:'&&u.hostname==='web.whatsapp.com')return;}catch{}return reject();}
+ if(name!=='browser.act')return reject();
+ const page=await browser.observe({},context.signal);let url:URL;try{url=new URL(page.url);}catch{return reject();}if(url.protocol!=='https:'||url.hostname!=='web.whatsapp.com')return reject();
+ const role=String(args.role||'').toLowerCase(),label=String(args.name||'').trim(),action=String(args.action||'');
+ if(action==='click'&&['button','link','listitem','option'].includes(role)&&/^message yourself$/i.test(label))return;
+ if(action==='fill'&&['textbox','combobox'].includes(role)&&/^search(?: chats| or start new chat)?$/i.test(label))return;
+ const selfHeader=String(page.snapshot||'').split('\n').some(line=>/^- heading "Message yourself"$/i.test(line.trim()));
+ if(selfHeader&&action==='fill'&&role==='textbox'&&/^(?:type a message|message)$/i.test(label))return;
+ return reject();
+}
+
+// A new Notepad process can restore the user's previous tabs. During the live
+// lesson, writes are confined to the explicitly created training document;
+// the native bridge rechecks the selected window immediately before UIA work.
+export async function guardDocumentTraining(name:string,args:any,context:ToolContext,effect:'read'|'write'){
+ const training=context.facts?.context?.training;
+ if(training?.lessonId!=='lesson-03'||training.environment!=='live')return;
+ const reject=()=>{throw Object.assign(new Error('The Notepad lesson is restricted to its isolated training document.'),{notDispatched:true});};
+ const document=training.trainingDocument;
+ if(typeof document!=='string'||!/^Muon-Training-[a-f0-9]{32}\.txt$/i.test(path.basename(document)))return reject();
+ if(name==='screen.capture')return reject();
+ if(effect==='read')return;
+ if(name==='apps.launch'){
+  const values=args.arguments;
+  if(!Array.isArray(values)||values.length!==1||typeof values[0]!=='string'||path.resolve(values[0]).toLowerCase()!==path.resolve(document).toLowerCase())return reject();
+  const stat=await fs.lstat(document);if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==0)return reject();
+  return;
+ }
+ if(name==='windows.focus'||name==='windows.control'&&args.action==='fill')return;
+ return reject();
+}
+
+// The first live file exercises operate only on direct children of an empty,
+// trainer-owned folder. Other lessons retain their normal tool permissions.
+export async function guardFileTraining(name:string,args:any,context:ToolContext,effect:'read'|'write'){
+ const training=context.facts?.context?.training;if(training?.lessonId!=='lesson-04'||training.environment!=='live')return;
+ const reject=()=>{throw Object.assign(new Error('The file lesson is restricted to its isolated training folder.'),{notDispatched:true});};
+ const folder=training.trainingFolder;if(typeof folder!=='string'||!/^MuonFileLesson-[a-f0-9]{32}$/i.test(path.basename(folder)))return reject();
+ const same=(x:string,y:string)=>process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;
+ const root=path.resolve(folder),info=await fs.lstat(root);if(!info.isDirectory()||info.isSymbolicLink()||!same(await fs.realpath(root),root))return reject();
+ if(['files.list','files.inspect','files.create','files.rename'].includes(name)){
+  const value=name==='files.list'?args.folder:args.path;if(typeof value!=='string')return reject();
+  const target=path.resolve(value);if(name==='files.list'?!same(target,root):!(same(path.dirname(target),root)||name==='files.inspect'&&same(target,root)))return reject();
+  try{if((await fs.lstat(target)).isSymbolicLink())return reject();}catch(e:any){if(e?.code!=='ENOENT')throw e;}
+  if(name==='files.rename'&&(typeof args.name!=='string'||path.basename(args.name)!==args.name))return reject();
+  return;
+ }
+ if(effect==='write')return reject();
+}
+
+export function guardLayoutTraining(name:string,args:any,context:ToolContext,effect:'read'|'write'){
+ const training=context.facts?.context?.training;if(training?.lessonId!=='lesson-05'||training.environment!=='live')return;
+ const reject=()=>{throw Object.assign(new Error('The layout lesson is restricted to its four training windows and frozen layout.'),{notDispatched:true});};
+ const expected=training.layoutWindows;if(!Array.isArray(expected)||expected.length!==4)return reject();
+ if(name==='screen.capture')return reject();
+ if(name==='windows.inspect'&&!expected.some((w:any)=>w.handle===args.handle))return reject();
+ if(name==='windows.arrange'){
+  if(!Array.isArray(args.windows)||args.windows.length!==4||new Set(args.windows.map((w:any)=>w.handle)).size!==4)return reject();
+  for(const w of args.windows){const target=expected.find((x:any)=>x.handle===w.handle);if(!target||JSON.stringify([w.x,w.y,w.x+w.width,w.y+w.height])!==JSON.stringify(target.bounds))return reject();}
+  return;
+ }
+ if(effect==='write')return reject();
+}
+
+export function guardVisualTraining(name:string,args:any,context:ToolContext,effect:'read'|'write'){
+ const t=context.facts?.context?.training;if(!['lesson-06','lesson-07'].includes(t?.lessonId)||t.environment!=='live')return;
+ const reject=()=>{throw Object.assign(new Error('The visual lesson is restricted to its training window and receipt.'),{notDispatched:true});};
+ const v=t.visualFixture;if(!v||!Number.isSafeInteger(v.handle)||!Number.isSafeInteger(v.pid)||typeof v.title!=='string'||typeof v.receiptPath!=='string')return reject();
+ if(name==='windows.inspect'||name==='windows.focus')return args.handle===v.handle?undefined:reject();
+ if(name==='screen.capture')return args.target==='window'&&args.handle===v.handle?undefined:reject();
+ if(name==='screen.input')return args.action===(t.lessonId==='lesson-06'?'click':'drag')?undefined:reject();
+ if(name==='files.inspect')return typeof args.path==='string'&&path.resolve(args.path).toLowerCase()===path.resolve(v.receiptPath).toLowerCase()?undefined:reject();
+ if(effect==='write')return reject();
+}
+
 export class Tools implements ToolHost {
  private specs=new Map<string,ToolSpec>();readonly browser:BrowserAdapter;readonly browserCoordinator:BrowserCoordinator;private processes=new Processes();private taskId='';private physicalWatching=false;private watchers:fsSync.FSWatcher[]=[];private watched=new Set<string>();private invalidated:((prefix:string,path?:string)=>void)|null=null;
  constructor(private root:string,private dataDir:string,private store:Store,private native:(op:string,args?:any,timeout?:number)=>Promise<any>,private cancelNative:()=>Promise<void>,private takeover:(fn:(()=>void)|null)=>void){
@@ -43,12 +138,17 @@ export class Tools implements ToolHost {
   add('environment.observe','Read operating system, current windows, installed browser profiles and connected browser status.','read',{},async()=>({platform:os.platform(),release:os.release(),architecture:os.arch(),windows:await this.native('windows'),browserConnected:this.browser.connected,browser:this.browser.sessionInfo,browsers:await this.browser.listProfiles().catch(()=>[]),observedAt:Date.now()}));
   add('apps.find','Find installed apps using Start-menu identities and executable registrations.','read',{query:'string'},async a=>this.native('apps',{query:String(a.query)}));
   add('apps.launch','Launch an observed executable, shortcut or shell:AppsFolder identity. Verify readiness separately.','write',{target:'string: observed launch target',arguments:'string[] optional'},async a=>this.native('launch',a));
-  add('windows.inspect','Read window bounds, PID and accessible controls.','read',{handle:'number'},async a=>this.native('inspect',a));
-  add('windows.focus','Bring an observed window to the foreground for visual interaction.','write',{handle:'number'},async a=>this.native('focus',a));
-  add('windows.arrange','Set window rectangles directly.','write',{windows:'array of {handle,x,y,width,height}'},async a=>this.native('arrange',a));
-  add('windows.control','Reacquire an accessible control and invoke, fill, select, toggle, expand, collapse or scroll.','write',{handle:'number',name:'string',controlType:'string',automationId:'string optional',action:'invoke|fill|select|toggle|expand|collapse|scroll',value:'value optional'},async a=>this.native('control',a));
-  add('screen.capture','Capture the foreground window. Returns imageDataUrl, captureId and physical geometry.','read',{handle:'number optional'},async a=>this.native('capture',a));
-  add('screen.input','Apply a click, key, text or stroke using a fresh captureId. Coordinates normalized 0-1000 in that capture.','write',{captureId:'string',action:'click|doubleClick|key|text|stroke',x:'number optional',y:'number optional',points:'array of {x,y} optional',value:'string optional'},async a=>this.native('input',a,30000));
+  const trainingWindow=(c:ToolContext)=>{const t=c.facts?.context?.training;return t?.lessonId==='lesson-03'&&t.environment==='live'&&typeof t.trainingDocument==='string'?{trainingWindowToken:path.basename(t.trainingDocument)}:{};};
+  const layoutWindow=(c:ToolContext,handle:number)=>{const t=c.facts?.context?.training,w=t?.lessonId==='lesson-05'&&t.environment==='live'?t.layoutWindows?.find((x:any)=>x.handle===handle):null;return w?{pid:w.pid,expectedTitle:w.title}:{};};
+  const visualWindow=(c:ToolContext)=>{const t=c.facts?.context?.training;return ['lesson-06','lesson-07'].includes(t?.lessonId)&&t.environment==='live'?t.visualFixture:undefined;};
+  add('windows.inspect','Read window bounds, PID and accessible controls.','read',{handle:'number',pid:'number optional'},async(a,c)=>{const v=visualWindow(c);return this.native('inspect',{...a,...trainingWindow(c),...layoutWindow(c,a.handle),...(v?{pid:v.pid,expectedTitle:v.title}:{})});});
+  add('windows.readControl','Independently read exactly one observed accessible control. Its name may change after editing; omit name only when controlType and optional automationId identify one control.','read',{handle:'number',pid:'number optional',name:'string optional',controlType:'string',automationId:'string optional'},async(a,c)=>this.native('readControl',{...a,...trainingWindow(c)}));
+  add('windows.focus','Bring an observed window to the foreground for visual interaction.','write',{handle:'number',pid:'number optional'},async(a,c)=>{const v=visualWindow(c);return this.native('focus',{...a,...trainingWindow(c),...(v?{pid:v.pid,expectedTitle:v.title}:{})});});
+  add('windows.arrange','Set window rectangles directly; independently inspect their resulting bounds.','write',{windows:'array of {handle,x,y,width,height}'},async(a,c)=>{const t=c.facts?.context?.training,expected=t?.lessonId==='lesson-05'&&t.environment==='live'?t.layoutWindows:undefined;return {...await this.native('arrange',{...a,...(expected?{trainingWindows:expected}:{})}),verified:false};});
+  add('windows.monitors','Inspect monitor rectangles and usable work areas in physical coordinates.','read',{},async()=>this.native('monitors',{}));
+  add('windows.control','Reacquire an accessible control and invoke, fill, select, toggle, expand, collapse or scroll.','write',{handle:'number',pid:'number optional',name:'string',controlType:'string',automationId:'string optional',action:'invoke|fill|select|toggle|expand|collapse|scroll',value:'value optional'},async(a,c)=>{const guard=trainingWindow(c);return this.native('control',{...a,...guard,...('trainingWindowToken' in guard?{strict:true}:{})});});
+  add('screen.capture','Capture a foreground window, desktop, monitor or region. Window captures provide a captureId for input.','read',{handle:'number optional',target:'window|desktop|monitor|region optional',monitorId:'number optional',bounds:'array of physical [left,top,right,bottom] optional'},async(a,c)=>{const v=visualWindow(c);return this.native('capture',{...a,...(v?{expectedWindow:v}:{})});});
+  add('screen.input','Apply a click, key, text, drag or stroke using a fresh window captureId. Coordinates normalized 0-1000 in that capture.','write',{captureId:'string',action:'click|doubleClick|key|text|drag|stroke',x:'number optional',y:'number optional',points:'array of {x,y} optional',value:'string optional'},async(a,c)=>{const v=visualWindow(c);return this.native('input',{...a,...(v?{expectedWindow:v}:{})},30000);});
   add('files.list','Inspect files in a user-selected folder, maximum 5000 entries.','read',{folder:'absolute path',recursive:'boolean optional'},async(a,c)=>{
    const folder=path.resolve(a.folder),stack=[folder],files:any[]=[],entries:any[]=[];while(stack.length&&entries.length<5000){c.signal.throwIfAborted();const dir=stack.pop()!;for(const e of await fs.readdir(dir,{withFileTypes:true})){const p=path.join(dir,e.name);if(e.isSymbolicLink())entries.push({path:p,name:e.name,kind:'link'});else if(e.isDirectory()){entries.push({path:p,name:e.name,kind:'directory'});if(a.recursive)stack.push(p);}else if(e.isFile()){const st=await fs.stat(p),file={path:p,name:e.name,size:st.size,mtime:st.mtimeMs};files.push(file);entries.push({...file,kind:'file'});}if(entries.length>=5000)break;}}
    if(this.taskId&&!this.watched.has(folder))try{const w=fsSync.watch(folder,{recursive:!!a.recursive},(_event,filename)=>{
@@ -65,7 +165,7 @@ export class Tools implements ToolHost {
    if(s.size!==a.expectedSize||s.mtimeMs!==a.expectedMtime)throw new Error('File changed since inspection');if(path.extname(source).toLowerCase()!==path.extname(target).toLowerCase())throw new Error('Use actual conversion to change file format');if(source===target)return {path:target,verified:true};
    const hash=async(p:string)=>createHash('sha256').update(await fs.readFile(p)).digest('hex');const before=await hash(source);await fs.link(source,target);if(await hash(target)!==before)throw new Error('Rename verification failed; original retained');await fs.unlink(source);return {path:target,sha256:before,verified:!fsSync.existsSync(source)&&fsSync.existsSync(target)};
   });
-  add('capabilities.inspect','Read available browser and Windows access capabilities. Connection status is live evidence, not personal knowledge.','read',{},async()=>({drivers:[{id:'extension',operations:['tabs','observe','act','run'],foreground:false,resources:await this.browser.listProfiles()},{id:'debugging',operations:['tabs','observe','act','run'],identity:'verified by profile window challenge',requiresBrowserApproval:true},{id:'isolated',operations:['open','observe','act','run'],signedIn:false},{id:'windows',operations:['inspect','control','capture','input','launch'],foreground:true,pageScripts:false,resources:await this.native('browsers')}],observedAt:Date.now()}));
+  add('capabilities.inspect','Read available browser and Windows access capabilities. Connection status is live evidence, not personal knowledge.','read',{},async()=>({drivers:[{id:'extension',operations:['tabs','observe','element','act','run'],foreground:false,resources:await this.browser.listProfiles()},{id:'debugging',operations:['tabs','observe','act','run'],identity:'verified by profile window challenge',requiresBrowserApproval:true},{id:'isolated',operations:['open','observe','element','act','run'],signedIn:false},{id:'windows',operations:['inspect','control','capture','input','launch'],foreground:true,pageScripts:false,resources:await this.native('browsers')}],observedAt:Date.now()}));
   add('browser.profiles','List paired Chrome/Edge profiles and whether each is connected, plus discovered profiles that have not been mapped. Never assume a browser-wide process means an individual profile is connected.','read',{},async()=>({profiles:await this.browser.listProfiles(),observedAt:Date.now()}));
   add('browser.connect','Connect a fresh browser or defer an installed profile until its page target is known.','write',{profile:'observed directory optional',profileId:'observed profile identity optional',channel:'chrome|msedge optional',mode:'existing|fresh|devtools|cdp|extension optional',cdpEndpoint:'explicit loopback endpoint optional'},async(a,c)=>{
    if(c.request&&a.mode!=='fresh'){
@@ -76,10 +176,15 @@ export class Tools implements ToolHost {
    }
    if(a.profileId&&a.mode==='devtools')throw Object.assign(new Error('Debugging does not establish a named profile identity.'),{notDispatched:true});
    if(!a.profileId&&!a.profile&&!['fresh','devtools'].includes(a.mode)&&!(a.mode==='cdp'&&a.cdpEndpoint))return {connected:false,deferred:true,verified:true,reason:'Resolve the resource identity with shared memory and live capabilities before connecting.'};
-   return this.browser.connect(a.profile||'',a.channel||'chrome',c.signal,{...a,mode:a.mode||'existing'});
+   return this.browser.connect(a.profile||'',a.channel||'chrome',c.signal,{...a,mode:a.mode||'existing',...(c.facts?.context?.training?.lessonId==='lesson-10'&&c.facts.context.training.environment==='fixture'?{headless:true}:{})});
   });
   add('browser.observe','Read visible text and accessible structure of the selected tab.','read',{},async(a,c)=>this.browser.observe(a,c.signal));
-  add('browser.tabs','List connected tabs; allProfiles includes tabs in all paired connected profiles.','read',{allProfiles:'boolean optional'},async(a,c)=>this.browser.tabs(c.signal,!!a.allProfiles));
+  add('browser.capture','Capture the selected paired-browser tab. Returns imageDataUrl, captureId and viewport geometry.','read',{},async(_a,c)=>this.browser.capture(c.signal));
+  add('browser.element','Reacquire an exact accessible element and inspect its value, disabled state and bounds.','read',{role:'observed ARIA role',name:'exact accessible name'},async(a,c)=>z.object({role:z.string(),name:z.string(),value:z.string().nullable(),disabled:z.boolean(),bounds:z.object({x:z.number(),y:z.number(),width:z.number().positive(),height:z.number().positive()}),url:z.string(),observedAt:z.number()}).parse(await this.browser.element(a,c.signal)));
+  add('browser.media','Inspect media identity and state; sampleMs up to 3000 checks whether playback advances.','read',{sampleMs:'number optional'},async(a,c)=>this.browser.media(a,c.signal));
+  add('browser.mediaControl','Play the current video muted or pause it; inspect playback separately.','write',{action:'playMuted|pause'},async(a,c)=>this.browser.mediaControl(a,c.signal));
+  add('browser.pointer','Use a fresh browser capture for a click, drag or continuous stroke. Coordinates are 0-1000 within the capture.','write',{captureId:'string',action:'click|drag|stroke',points:'array of {x,y}'},async(a,c)=>this.browser.pointer(a,c.signal));
+  add('browser.tabs','List connected tabs; complete=false means no browser is connected and does not prove there are no tabs. allProfiles includes tabs in all paired connected profiles.','read',{allProfiles:'boolean optional'},async(a,c)=>this.browser.tabs(c.signal,!!a.allProfiles));
   add('browser.select','Select an observed stable tab ID and profile, or an index from the last tab list, without focusing its window.','write',{index:'number optional',tabId:'number optional',profileId:'paired profile ID optional'},async(a,c)=>this.browser.select(a.index,c.signal,a.tabId,a.profileId));
   add('browser.open','Choose an installed profile, verify its identity, and open a site using an available route. Ask if the account is unclear. Set requireExisting=false only for public tasks.','write',{url:'HTTP(S) URL',profileId:'observed installed or paired profile ID optional',channel:'explicitly requested chrome|msedge optional',scope:'user for reusable choices; task for this time only; optional',requireExisting:'boolean optional: true if signed-in state may be needed; false only for public tasks'},async(a,c)=>this.openBrowser(a,c));
   add('browser.navigate','Navigate the selected tab to a known URL. If no tab is selected, choose a profile for the site first.','write',{url:'HTTP(S) URL'},async(a,c)=>!this.browser.connected||!!c.facts?.context?.browserDeferredProfileId||this.browser.sessionInfo.mode==='devtools'&&!this.browser.sessionInfo.taskActive||this.browser.sessionInfo.mode==='muon'&&this.browser.sessionInfo.tabId===null?this.openBrowser(a,c):this.browser.navigate(a.url,c.signal));
@@ -112,7 +217,7 @@ export class Tools implements ToolHost {
   add('api.request','Call an explicitly configured documented API. Inspect effects separately with api.read.','write',{service:'configured service ID',path:'relative endpoint',method:'POST|PUT|PATCH|DELETE',body:'object optional'},async(a,c)=>this.requestService(a,c));
  }
  private async openBrowser(a:any,c:ToolContext){
-  try{const context=c.facts?.context||{};const result=await this.browserCoordinator.open(String(a.url),{profileId:a.profileId||context.browserDeferredProfileId,channel:a.channel,requireExisting:a.requireExisting,taskId:c.taskId,scope:a.scope,debugDecision:context.browserDebugDecision},c.signal);delete context.browserDebugDecision;delete context.browserDeferredProfileId;return result;}catch(e:any){
+  try{const context=c.facts?.context||{},fixture=context.training?.lessonId==='lesson-10'&&context.training.environment==='fixture';const result=await this.browserCoordinator.open(String(a.url),{profileId:fixture?undefined:a.profileId||context.browserDeferredProfileId,channel:a.channel,requireExisting:fixture?false:a.requireExisting,headless:fixture,taskId:c.taskId,scope:a.scope,debugDecision:context.browserDebugDecision},c.signal);delete context.browserDebugDecision;delete context.browserDeferredProfileId;return result;}catch(e:any){
    if(c.signal.aborted||['INPUT_REQUIRED','BROWSER_DEBUG_SETUP'].includes(e.code)||!e.notDispatched)throw e;
    e.code='CAPABILITY_UNAVAILABLE';e.message+=' Background capability is unavailable. Inspect capabilities and the requested resource using Windows controls; preserve the requested identity and verify effects. Do not retry the same connection or launch.';throw e;
   }
@@ -129,7 +234,7 @@ export class Tools implements ToolHost {
  }
  catalog(){return [...this.specs.values()].map(({execute,...spec})=>spec);}
  async confirmBrowserProfile(origin:string,profileId:string){return this.browserCoordinator.remember(origin,profileId);}
- async run(name:string,args:any,context:ToolContext,readOnly:boolean){const tool=this.specs.get(name);if(!tool)throw new Error(`Unknown tool ${name}`);if(readOnly&&tool.effect!=='read')throw new Error('An observation cannot dispatch an effect');context.signal.throwIfAborted();try{validateValue(tool.inputSchema,args,'arguments');}catch(e:any){e.notDispatched=true;throw e;}const start=Date.now();try{const visual=name.startsWith('screen.')||name==='windows.focus'||name==='windows.control';if(visual&&!this.physicalWatching){await this.native('watch',{enabled:true});this.physicalWatching=true;}else if(name.startsWith('browser.')&&this.physicalWatching){await this.native('watch',{enabled:false});this.physicalWatching=false;}const result=await tool.execute(args,context);validateValue(tool.outputSchema,result,'tool result');await this.store.call('event',{taskId:context.taskId,kind:'tool.result',data:{tool:name,latencyMs:Date.now()-start,verified:result?.verified??null,dispatchStatus:tool.effect==='read'?'not_dispatched':'applied',observationId:randomUUID()}});return result;}catch(e:any){if(/^(File changed since inspection|Use actual conversion|Capture expired|Pixels changed since capture|Window geometry or focus changed|Target missing or ambiguous)/.test(e.message))e.notDispatched=true;await this.store.call('event',{taskId:context.taskId,kind:'tool.error',data:{tool:name,message:e.message,dispatchStatus:e.notDispatched?'not_dispatched':'unknown'}});throw e;}}
+ async run(name:string,args:any,context:ToolContext,readOnly:boolean){const tool=this.specs.get(name);if(!tool)throw new Error(`Unknown tool ${name}`);if(readOnly&&tool.effect!=='read')throw new Error('An observation cannot dispatch an effect');context.signal.throwIfAborted();try{validateValue(tool.inputSchema,args,'arguments');}catch(e:any){e.notDispatched=true;throw e;}const start=performance.now(),span={spanId:randomUUID(),tool:name,frameId:context.frameId,nodeId:context.nodeId,procedureId:context.procedureId,procedureVersion:context.procedureVersion,runId:context.runId,lessonId:context.lessonId};await this.store.call('event',{taskId:context.taskId,kind:'tool.started',data:span});try{await guardMessagingTraining(name,args,context,this.browser,tool.effect);await guardDocumentTraining(name,args,context,tool.effect);await guardFileTraining(name,args,context,tool.effect);guardLayoutTraining(name,args,context,tool.effect);guardVisualTraining(name,args,context,tool.effect);const visual=name.startsWith('screen.')||name==='windows.focus'||name==='windows.control'||name==='windows.arrange';if(visual&&!this.physicalWatching){await this.native('watch',{enabled:true});this.physicalWatching=true;}else if(name.startsWith('browser.')&&this.physicalWatching){await this.native('watch',{enabled:false});this.physicalWatching=false;}const result=await tool.execute(args,context);validateValue(tool.outputSchema,result,'tool result');await this.store.call('event',{taskId:context.taskId,kind:'tool.result',data:{...span,latencyMs:Math.round(performance.now()-start),verified:result?.verified??null,dispatchStatus:tool.effect==='read'?'not_dispatched':'applied',observationId:randomUUID()}});return result;}catch(e:any){if(/^(File changed since inspection|Use actual conversion|Capture expired|Pixels changed since capture|Window geometry or focus changed|Target missing or ambiguous|Training document is not the selected)/.test(e.message))e.notDispatched=true;await this.store.call('event',{taskId:context.taskId,kind:'tool.error',data:{...span,latencyMs:Math.round(performance.now()-start),message:e.message,dispatchStatus:e.notDispatched?'not_dispatched':'unknown',cancelled:context.signal.aborted}});throw e;}}
  private scriptDir(id:string){if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid script identity');return path.join(this.dataDir,'scripts',id);}
  private async runScript(a:any,c:ToolContext,fixture:boolean){
   const dir=this.scriptDir(a.id),manifest=JSON.parse(await fs.readFile(path.join(dir,'manifest.json'),'utf8'));if(!fixture&&!manifest.fixturePassed)throw new Error('Test this script before running it');

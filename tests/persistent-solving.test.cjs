@@ -53,6 +53,32 @@ test('step 7 recovery replaces dependent continuation and retains earlier writes
  const planner={route:async()=>intent,plan:async()=>({procedure:plans++?repaired:initial,inputs:{}}),reason:async()=>{throw new Error('Information missing: upstream directory was guessed')},recover:async()=>({kind:'investigate',strategy:'Inspect actual file target',instruction:'Inspect the created path and update its dependent verification',purpose:'information'})};
  const {brain}=await setup(t,planner,{'files.create':()=>{writes++;return {verified:false}},'files.inspect':a=>({path:a.path,exists:true,isFile:true}),probe:()=>({ok:true})});await brain.message('create');await brain.wait();assert.equal(brain.current.status,'completed',brain.current.error);assert.equal(writes,1);assert.equal(brain.current.repairs,1);assert.equal(brain.current.outcomes.length,1);assert.equal(brain.current.context.unverified.length,0);
 });
+test('a fresh internal precondition does not satisfy a required outcome',()=>{
+ const observe={id:'read',kind:'observe',label:'Inspect destination',tool:'files.inspect',args:{path:'C:\\training\\archive.txt'},output:'file',next:'check'};
+ const check={id:'check',kind:'verify',label:'Check destination absent',condition:{ref:'locals.file.exists',op:'equals',value:false},message:'Destination exists',next:'done'};
+ const frame={id:'frame',procedure:graph([observe,check,done]),locals:{file:{path:'C:\\training\\archive.txt',exists:false,isFile:false}},evidence:{file:{kind:'observe',nodeId:'read',observedStep:1}}};
+ const task={intent:{goal:{outcomes:[{id:'final',kind:'file_exists',description:'Destination exists',target:'archive.txt'}]}},steps:2,context:{unverified:[]}};
+ const evidence=verifyOutcome(task,frame,check,{locals:frame.locals});assert.equal(evidence.matchedGoal,false);assert.deepEqual(evidence.effectIds,[]);assert.notEqual(evidence.outcomeId,'final');
+ frame.evidence.file.stale=true;assert.throws(()=>verifyOutcome(task,frame,check,{locals:frame.locals}),/current independent/);
+});
+test('parent verification recognizes only a completed child call',()=>{
+ const read={id:'read',kind:'observe',tool:'files.inspect',args:{path:'C:\\training\\saved.txt'},output:'file'};
+ const frame={id:'parent',procedure:{nodes:[{id:'child',kind:'call'},read]},locals:{file:{path:'C:\\training\\saved.txt',exists:true,isFile:true}},evidence:{file:{kind:'observe',nodeId:'read',observedStep:5},childResult:{kind:'call',nodeId:'child'}}};
+ const task={intent:{goal:{outcomes:[{id:'saved',kind:'file_exists',target:'C:\\training\\saved.txt',description:'Saved file',check:{tool:'files.inspect',field:'exists',op:'equals',value:true}}]}},steps:6,context:{unverified:[],completedEffects:[]}};
+ const verify={id:'verify',kind:'verify',condition:{ref:'locals.file.exists',op:'equals',value:true},message:'Missing',outcomeId:'saved',effects:['child']};
+ const evidence=verifyOutcome(task,frame,verify,{locals:frame.locals});assert.equal(evidence.matchedGoal,true);assert.deepEqual(evidence.effectIds,[]);
+ delete frame.evidence.childResult;assert.throws(()=>verifyOutcome(task,frame,verify,{locals:frame.locals}),/unknown effect/);
+ frame.evidence.childResult={kind:'call',nodeId:'child',stale:true};assert.throws(()=>verifyOutcome(task,frame,verify,{locals:frame.locals}),/unknown effect/);
+});
+test('a reused file observation cannot verify a different path',()=>{
+ const read={id:'read',kind:'observe',tool:'files.inspect',args:{path:'C:\\training\\other.txt'},output:'file'};
+ const frame={id:'child',procedure:{contract:{scope:'local'},nodes:[read]},locals:{file:{path:'C:\\training\\other.txt',exists:false,isFile:false}},evidence:{file:{kind:'observe',nodeId:'read',observedStep:1}}};
+ const task={intent:{goal:{outcomes:[{id:'absent',kind:'state',target:'C:\\training\\requested.txt',description:'Requested file is absent',check:{tool:'files.inspect',field:'exists',op:'equals',value:false}}]}},steps:2,context:{unverified:[]}};
+ const verify={id:'check',kind:'verify',condition:{ref:'locals.file.exists',op:'equals',value:false},message:'File exists'};
+ assert.equal(verifyOutcome(task,frame,verify,{locals:frame.locals}).matchedGoal,false);
+ assert.throws(()=>verifyOutcome(task,frame,{...verify,outcomeId:'absent'},{locals:frame.locals}),/not the requested target/);
+ frame.locals.file.path='C:\\training\\requested.txt';assert.equal(verifyOutcome(task,frame,verify,{locals:frame.locals}).matchedGoal,true);
+});
 test('renamed equivalent failures retain their fingerprint; repeated operations lead to actionable assistance',async t=>{
  assert.equal(failureFingerprint('wrong type',{kind:'reason',id:'a'}),failureFingerprint('wrong type',{kind:'reason',id:'renamed'}));assert.equal(digest(stableEvidence({observedAt:1,value:2})),digest(stableEvidence({observedAt:99,value:2})));
  let calls=0;const planner={plan:async()=>({procedure:graph([{id:'read',kind:'observe',label:'Read unavailable target',tool:'probe',args:{},output:'value',next:'done'},done]),inputs:{}}),recover:async()=>{calls++;return {kind:'investigate',strategy:'Same source',instruction:'Try source again',purpose:'information'}}};

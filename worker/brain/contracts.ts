@@ -2,17 +2,17 @@ import {z} from 'zod';
 import {createHash} from 'node:crypto';
 
 export const CONTRACT_VERSION=2;
-export const resourceRequestSchema=z.object({id:z.string(),kind:z.enum(['application','folder','browser']),query:z.string(),include:z.array(z.string()).default([]),exclude:z.array(z.string()).default([])}).strict();
+export const resourceRequestSchema=z.object({id:z.string(),kind:z.enum(['application','folder','browser','window']),query:z.string(),include:z.array(z.string()).default([]),exclude:z.array(z.string()).default([])}).strict();
 export const outcomeSchema=z.object({id:z.string(),description:z.string(),kind:z.enum(['app_open','file_exists','state','information']),resourceId:z.string().optional(),target:z.string().optional(),check:z.object({tool:z.string(),field:z.string(),op:z.enum(['equals','contains','exists','truthy','greater']),value:z.unknown().optional()}).strict().optional()}).strict();
 export const goalSchema=z.object({objective:z.string().min(1),resources:z.array(resourceRequestSchema),outcomes:z.array(outcomeSchema).min(1),permittedTools:z.array(z.string()).min(1)}).strict();
 export const intentSchema=z.object({kind:z.enum(['conversation','task','answer','correction','guidance','control']),reply:z.string().default(''),request:z.string().default(''),contextDependent:z.boolean().default(true),goal:goalSchema.optional(),control:z.enum(['pause','resume','cancel','defer']).optional(),corrections:z.array(z.object({resourceId:z.string(),temporary:z.boolean().default(false)})).default([])}).strict();
 export type IntentEnvelope=z.infer<typeof intentSchema>;
 export type Goal=z.infer<typeof goalSchema>;
-export type ResourceBinding={id:string;kind:'application'|'folder'|'browser';query:string;value:any;source:'observed'|'preference'|'user';observedAt:number;factId?:string};
+export type ResourceBinding={id:string;kind:'application'|'folder'|'browser'|'window';query:string;value:any;source:'observed'|'preference'|'user';observedAt:number;factId?:string};
 export type OutcomeEvidence={outcomeId:string;frameId:string;nodeId:string;observationNode:string;step:number;description:string;effectIds:string[]};
 export type RecoveryAttempt={fingerprint:string;strategy:string;evidenceHash:string;error:string;at:string;progress:boolean};
 export type RecoveryState={episode:number;calls:number;activeMs:number;startedAt:number;attempts:RecoveryAttempt[];strategy?:string;failure?:string;needsDifferentStrategy?:boolean;awaiting?:'continue'|'manual_action'|'demonstration'|'information';surface?:number;before?:any};
-export type ProcedureContract={version:number;goalKey:string;permittedTools:string[]};
+export type ProcedureContract={version:number;goalKey?:string;permittedTools:string[]};
 export type ToolFailure=Error & {code?:string;notDispatched?:boolean;dispatchStatus?:'not_dispatched'|'unknown';choices?:any[]};
 
 export function canonical(value:any):any{

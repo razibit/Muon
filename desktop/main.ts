@@ -5,6 +5,8 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {defaults,sanitizeSettings,restorePosition,sanitizeMascotScale,mascotSize,fitMascotSize,clampPosition,resizeScaleFromDrag,MuonSettings,VoiceState,Point,Rectangle} from './settings';
 import type {Question} from '../worker/brain/graph';
+import {startTrainerServer,trainerPipeName} from './trainer';
+import type {Server} from 'node:net';
 
 app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
 if(process.env.MUON_TEST_USER_DATA)app.setPath('userData',process.env.MUON_TEST_USER_DATA);
@@ -12,7 +14,8 @@ const instanceLocked=process.env.MUON_TEST_INSTANCE==='1'||app.requestSingleInst
 if(!instanceLocked){console.error('Muon is already running. Quit it from the tray and start it again to load the latest build.');app.quit();}
 const initialBuildTime=(()=>{try{return fs.statSync(__filename).mtimeMs;}catch{return 0;}})();
 let mainWindow:BrowserWindow|null=null, mascot:BrowserWindow|null=null, audioHost:BrowserWindow|null=null,tray:Tray|null=null,worker:ChildProcess|null=null;
-let quitting=false,settings:MuonSettings={...defaults},phase:VoiceState='idle',speechReturnPhase:VoiceState|null=null,taskStatus='Ready',hasQuestion=false,workerReady=false,audioReady=false,wakeReady=false,paused=false,settingsLoadError='';
+let trainerServer:Server|null=null;
+let quitting=false,quitReady=false,quitPending=false,settings:MuonSettings={...defaults},phase:VoiceState='idle',speechReturnPhase:VoiceState|null=null,taskStatus='Ready',hasQuestion=false,workerReady=false,audioReady=false,wakeReady=false,paused=false,settingsLoadError='';
 let voiceQueue:string[]=[],ring:string[]=[],audioTimer:NodeJS.Timeout|null=null,connectionTimer:NodeJS.Timeout|null=null,idleTimer:NodeJS.Timeout|null=null,mascotSaveTimer:NodeJS.Timeout|null=null,mascotSizeSaveTimer:NodeJS.Timeout|null=null;
 let mascotReady=false;
 let activeQuestion:Question|null=null,questionExpanded=false,questionDeferred=false,questionVersion=0;
@@ -70,6 +73,7 @@ function startWorker():Promise<void>{
   if(worker!==running)return;
   if(m.id){const p=pending.get(m.id);if(p){clearTimeout(p.timer);pending.delete(m.id);m.error?p.reject(new Error(m.error)):p.resolve(m.result);}return;}
   if(!m.event)return;
+  if(m.event==='fatal'){const message=String(m.data||'Agent startup failed.');if(!settled){settled=true;clearTimeout(startupTimer);reject(new Error(message));}emitMain('warning',message);return;}
   if(m.event==='ready'){workerReady=true;workerFailures=0;if(!settled){settled=true;clearTimeout(startupTimer);resolve();}const version=questionVersion;void call('state').then(s=>{if(worker===running&&questionVersion===version){const q=s.currentTask?.status==='waiting'?s.currentTask.question:null;setPendingQuestion(q);emitMain('question',q);}}).catch(()=>{});emitMain('ready',true);configureVoice();if(audioReady)fire('audioHostReady',{ready:true});if(audioReady&&settings.activation==='wake'&&!paused)startWake().catch(showError);return;}
   if(m.event==='voicePlayback'){emitAudio('play',{...m.data,speakerId:settings.speakerId,volume:settings.volume});return;}
   if(m.event==='voiceCancelPlayback'){emitAudio('stopPlayback');return;}
@@ -339,6 +343,10 @@ function registerIpc(){
  });
  ipcMain.on('muon:playback-done',(e,data)=>{if(e.sender===audioHost?.webContents)fire('playbackDone',data);});
 }
-if(instanceLocked){app.on('second-instance',()=>{showMain();try{if(fs.statSync(__filename).mtimeMs!==initialBuildTime)emitMain('warning','Muon is already running an older build. Quit it from the tray and start it again to load the latest changes.');}catch{}});app.whenReady().then(()=>{loadSettings();loadKey();createWindows();registerIpc();const ok=globalShortcut.register('CommandOrControl+Alt+Shift+S',()=>{stopTask().catch(showError);});if(!ok)mainWindow?.webContents.once('did-finish-load',()=>emitMain('warning','Global Stop shortcut unavailable.'));startWorker();});}
+if(instanceLocked){app.on('second-instance',()=>{showMain();try{if(fs.statSync(__filename).mtimeMs!==initialBuildTime)emitMain('warning','Muon is already running an older build. Quit it from the tray and start it again to load the latest changes.');}catch{}});app.whenReady().then(()=>{loadSettings();loadKey();const headlessTest=process.env.MUON_TEST_INSTANCE==='1'&&process.env.MUON_TEST_HEADLESS==='1',headlessTrainer=!!process.env.MUON_TRAINER_PIPE&&process.env.MUON_TRAINER_HEADLESS==='1';if(!headlessTest&&!headlessTrainer)createWindows();registerIpc();if(process.env.MUON_TRAINER_PIPE){const pipe=process.env.MUON_TRAINER_PIPE==='1'?trainerPipeName():process.env.MUON_TRAINER_PIPE;trainerServer=startTrainerServer(pipe,async(op,args)=>{if(op==='trainingQuit'){setTimeout(()=>app.quit(),100);return {quitting:true};}return call(op,args);});trainerServer.on('error',error=>console.error('Training interface unavailable:',error.message));}const ok=globalShortcut.register('CommandOrControl+Alt+Shift+S',()=>{stopTask().catch(showError);});if(!ok)mainWindow?.webContents.once('did-finish-load',()=>emitMain('warning','Global Stop shortcut unavailable.'));void startWorker().catch(showError);});}
 app.on('window-all-closed',()=>{if(quitting)app.quit();});
-app.on('before-quit',()=>{quitting=true;clearTimers();if(focusTimer)clearTimeout(focusTimer);focusTimer=null;chooser?.watcher?.kill();chooser=null;globalShortcut.unregisterAll();if(mascotSaveTimer||mascotSizeSaveTimer||mascotResize||questionExpanded){if(mascotSaveTimer)clearTimeout(mascotSaveTimer);mascotSaveTimer=null;if(questionExpanded)capturePromptMovement();else if(mascot&&!mascot.isDestroyed()){const b=mascot.getBounds();settings={...settings,mascotPosition:{x:b.x,y:b.y}};}try{saveSettingsNow();}catch(error){console.error('Could not save mascot settings on exit:',error);}}if(worker?.connected)worker.send({id:randomUUID(),op:'shutdown'});});
+app.on('before-quit',event=>{
+ if(!quitReady&&worker?.connected){event.preventDefault();if(quitPending)return;quitPending=true;quitting=true;const child=worker;
+  void (async()=>{try{await Promise.race([call('shutdown'),new Promise((_,reject)=>setTimeout(()=>reject(new Error('Agent shutdown timed out.')),10000))]);if(child.exitCode===null)await Promise.race([new Promise<void>(resolve=>child.once('exit',()=>resolve())),new Promise<void>(resolve=>setTimeout(resolve,2000))]);}catch(error:any){console.error('Agent shutdown:',error.message);if(child.exitCode===null)child.kill();}finally{quitReady=true;app.quit();}})();return;}
+ quitting=true;trainerServer?.close();clearTimers();if(focusTimer)clearTimeout(focusTimer);focusTimer=null;chooser?.watcher?.kill();chooser=null;globalShortcut.unregisterAll();if(mascotSaveTimer||mascotSizeSaveTimer||mascotResize||questionExpanded){if(mascotSaveTimer)clearTimeout(mascotSaveTimer);mascotSaveTimer=null;if(questionExpanded)capturePromptMovement();else if(mascot&&!mascot.isDestroyed()){const b=mascot.getBounds();settings={...settings,mascotPosition:{x:b.x,y:b.y}};}try{saveSettingsNow();}catch(error){console.error('Could not save mascot settings on exit:',error);}}
+});

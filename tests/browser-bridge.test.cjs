@@ -11,6 +11,11 @@ const {BrowserAdapter}=require('../dist/worker/brain/browser.cjs');
 const {BrowserCoordinator}=require('../dist/worker/brain/browser-coordinator.cjs');
 const {Tools}=require('../dist/worker/brain/tools.cjs');
 
+test('listing tabs before connection reports unknown rather than an empty browser',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-tabs-offline-')),adapter=new BrowserAdapter(dir);t.after(async()=>{await adapter.shutdown();fs.rmSync(dir,{recursive:true,force:true});});
+ const result=await adapter.tabs(AbortSignal.timeout(3000));assert.equal(result.connected,false);assert.equal(result.complete,false);assert.deepEqual(result.tabs,[]);
+});
+
 async function waitFor(predicate,ms=5000){const until=Date.now()+ms;while(Date.now()<until){const value=predicate();if(value)return value;await new Promise(r=>setTimeout(r,20));}throw new Error('Timed out waiting for bridge state');}
 async function fakeExtension(dataDir,{label,channel='chrome',tabs=[],id=randomUUID()}){
  const endpoint=JSON.parse(fs.readFileSync(path.join(dataDir,'browser-bridge-endpoint.json'),'utf8'));
@@ -28,8 +33,10 @@ async function fakeExtension(dataDir,{label,channel='chrome',tabs=[],id=randomUU
 
 test('paired profiles route tabs without changing the default or guessing an account',async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-bridge-test-'));const adapter=new BrowserAdapter(dir);await adapter.initializeBridge();
+ assert.deepEqual(adapter.bridge.health(),{hosts:0,authenticated:0,identified:0,paired:0});
  const personal=await fakeExtension(dir,{label:'Personal',tabs:[{id:1,url:'https://example.test/work',title:'Work',active:false}]});
  const work=await fakeExtension(dir,{label:'Work',channel:'msedge',tabs:[{id:2,url:'https://other.test/',title:'Other',active:true}]});
+ assert.deepEqual(adapter.bridge.health(),{hosts:2,authenticated:2,identified:2,paired:2});
  t.after(async()=>{await adapter.shutdown();personal.socket.destroy();work.socket.destroy();fs.rmSync(dir,{recursive:true,force:true});});
  const signal=AbortSignal.timeout(15000);await adapter.connect('','chrome',signal,{mode:'existing',profileId:work.id,scopeProfile:false});
  const match=await adapter.open('https://example.test/work',signal);assert.equal(match.reused,true);assert.equal(match.profileId,personal.id);

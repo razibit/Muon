@@ -2,7 +2,7 @@ import {BrowserAdapter,BrowserChannel,BrowserMode,BrowserProfile} from './browse
 
 type ConfigStore={call<T=any>(op:string,args?:any):Promise<T>};
 type Profile={id:string;label:string;channel:BrowserChannel;connected:boolean;legacyProfile?:string;aliases?:string[]};
-type OpenOptions={taskId?:string;scope?:"user"|"task";request?:string;profileId?:string;defaultProfileId?:string;legacyProfile?:string;channel?:BrowserChannel;defaultChannel?:BrowserChannel;mode?:BrowserMode;requireExisting?:boolean;confirmedProfile?:string;pendingSetup?:{origin:string;channel:BrowserChannel;profile:string};cdpEndpoint?:string;debugDecision?:{profileId:string;action:'continue'|'desktop'}};
+type OpenOptions={taskId?:string;scope?:"user"|"task";request?:string;profileId?:string;defaultProfileId?:string;legacyProfile?:string;channel?:BrowserChannel;defaultChannel?:BrowserChannel;mode?:BrowserMode;requireExisting?:boolean;headless?:boolean;confirmedProfile?:string;pendingSetup?:{origin:string;channel:BrowserChannel;profile:string};cdpEndpoint?:string;debugDecision?:{profileId:string;action:'continue'|'desktop'}};
 
 export function siteOrigin(value:string){let u:URL;try{u=new URL(value);}catch{throw before('Use a valid HTTP(S) website address.');}if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw before('Use an HTTP(S) website address.');return u.origin;}
 const before=(message:string)=>Object.assign(new Error(message),{notDispatched:true});
@@ -18,7 +18,7 @@ export class BrowserCoordinator {
  async forget(origin:string){const found=await this.store.call<any>('memoryFind',{entityId:'resource:'+siteOrigin(origin),predicate:'access.context'});for(const f of found.facts)await this.store.call('memoryForget',{id:f.id});return {origin};}
  async open(url:string,options:OpenOptions,signal:AbortSignal){
   const origin=siteOrigin(url);signal.throwIfAborted();
-  if(options.requireExisting===false&&!options.profileId){await this.browser.connect('',options.channel||'chrome',signal,{mode:'fresh'});return this.browser.open(url,signal);}
+  if(options.requireExisting===false&&!options.profileId){await this.browser.connect('',options.channel||'chrome',signal,{mode:'fresh',...(options.headless?{headless:true}:{})});return this.browser.open(url,signal);}
   const bridge=this.browser.bridge;if(bridge)await bridge.start();
   const profiles:BrowserProfile[]=(await this.browser.listProfiles()).filter(p=>!options.channel||p.channel===options.channel);
   for(const p of profiles){await this.store.call('ensureEntity',{entity:{id:p.id,type:'browserProfile',name:p.name,aliases:[p.installedName,p.profile].filter(Boolean)}});if(p.installationId&&p.installationId!==p.id)await this.store.call('ensureEntity',{entity:{id:p.installationId,type:'browserProfile',name:p.name,aliases:[p.installedName,p.profile].filter(Boolean)}});}

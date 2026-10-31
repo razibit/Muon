@@ -18,8 +18,8 @@ test('planner records task-linked validation attempts without logging task conte
 test('invalid graph telemetry reports a fixed reason without its private node identifiers',async()=>{
  const events=[];let calls=0;
  const store={call:async(op,a)=>{if(op==='event')events.push(a);return []}};
- const graph={id:'candidate',version:1,title:'Fixture',description:'Fixture',inputs:[],outputs:[],entry:'private-entry',nodes:[{id:'private-entry',kind:'branch',label:'Branch',condition:{ref:'inputs.known',op:'exists'},next:'done',otherwise:'private-missing'},{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]};
- const planner=new MetaPlanner(async()=>{calls++;return {procedure:{...graph,nodes:[{...graph.nodes[0],otherwise:calls===1?'private-missing':'done'},graph.nodes[1]]},inputs:{}}},store);
+ const graph={id:'candidate',version:1,title:'Fixture',description:'Fixture',inputs:[{name:'known',type:'boolean',description:'Known input'}],outputs:[],entry:'private-entry',nodes:[{id:'private-entry',kind:'branch',label:'Branch',condition:{ref:'inputs.known',op:'exists'},next:'done',otherwise:'private-missing'},{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]};
+ const planner=new MetaPlanner(async()=>{calls++;return {procedure:{...graph,nodes:[{...graph.nodes[0],otherwise:calls===1?'private-missing':'done'},graph.nodes[1]]},inputs:{known:true}}},store);
  await planner.plan({id:'task-graph',request:'private request',context:{},frames:[],error:null,pendingAction:null},[],[],new AbortController().signal);
  assert.equal(events[0].data.phase,'graph');assert.equal(events[0].data.category,'dangling_edge');assert.equal(events[1].data.ok,true);
  assert.doesNotMatch(JSON.stringify(events),/private/);

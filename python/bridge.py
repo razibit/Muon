@@ -21,6 +21,12 @@ def window_info(h):
 def ensure_window(h,pid):
  if not win32gui.IsWindow(h) or win32process.GetWindowThreadProcessId(h)[1]!=pid:raise ValueError('Window changed; inspect it again')
 
+def ensure_expected_window(h,expected):
+ if not expected:return
+ if h!=int(expected['handle']):raise ValueError('Training capture targets a different window')
+ ensure_window(h,int(expected['pid']))
+ if win32gui.GetWindowText(h)!=expected['title']:raise ValueError('Training window identity changed')
+
 def focus_window(h):
  if win32gui.IsIconic(h):win32gui.ShowWindow(h,9)
  if win32gui.GetForegroundWindow()==h:return True
@@ -122,6 +128,31 @@ def process_identity(pid):
  finally:kernel.CloseHandle(handle)
  return result
 
+def execution_alias_appid(target):
+ # Windows execution aliases are reparse points, not the final executable.
+ # Accept only the AppExecLink tag and a well-formed package/application ID.
+ import struct, win32file, win32con, winioctlcon
+ try:
+  handle=win32file.CreateFile(target,0,win32con.FILE_SHARE_READ|win32con.FILE_SHARE_WRITE|win32con.FILE_SHARE_DELETE,None,win32con.OPEN_EXISTING,0x00200000,None)
+  try:data=win32file.DeviceIoControl(handle,winioctlcon.FSCTL_GET_REPARSE_POINT,None,16384)
+  finally:handle.Close()
+  if len(data)<14:return ''
+  tag,length,_=struct.unpack_from('<IHH',data)
+  if tag!=0x8000001b or length<6 or len(data)<8+length:return ''
+  payload=data[8:8+length]
+  if struct.unpack_from('<I',payload)[0]!=3:return ''
+  fields=payload[4:].decode('utf-16le').split('\0')
+  if len(fields)<2 or not fields[0] or not fields[1].startswith(fields[0]+'!'):return ''
+  return fields[1]
+ except Exception:return ''
+
+def ensure_training_window(handle, token):
+ if not token:return
+ info=window_info(handle)
+ expected=(str(token)+' - Notepad').casefold()
+ if info['title'].lstrip('*').casefold()!=expected or process_identity(info['pid'])['appId'].casefold()!='microsoft.windowsnotepad_8wekyb3d8bbwe!app':
+  raise ValueError('Training document is not the selected Notepad window; inspect the target again')
+
 def inspect_app(target):
  target=str(target)
  if target.lower().endswith('.lnk'):
@@ -129,7 +160,7 @@ def inspect_app(target):
   pythoncom.CoInitialize()
   try:target=win32com.client.Dispatch('WScript.Shell').CreateShortcut(target).TargetPath
   finally:pythoncom.CoUninitialize()
- appid=target[len('shell:AppsFolder\\'):] if target.startswith('shell:AppsFolder\\') else ''
+ appid=target[len('shell:AppsFolder\\'):] if target.startswith('shell:AppsFolder\\') else execution_alias_appid(target)
  windows=[];identities={}
  def visit(h,_):
   if not win32gui.IsWindowVisible(h):return
@@ -249,10 +280,20 @@ def desktop_handle(op,a):
   import subprocess
   target=str(a['target'])
   if target.startswith('shell:AppsFolder\\') or target.lower().endswith('.lnk'):os.startfile(target)
-  elif os.path.isfile(target):subprocess.Popen([target]+list(a.get('arguments',[])))
+  elif os.path.isfile(target):
+   # Applications outlive the helper and Muon itself. If Windows does not
+   # permit breaking away from the helper's job, fail rather than create a
+   # process that cancellation or shutdown could unexpectedly terminate.
+   subprocess.Popen([target]+list(a.get('arguments',[])),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB|subprocess.DETACHED_PROCESS)
   else:raise ValueError('Resolve an installed app target before launching')
   return {'dispatched':True,'verified':False}
  if op=='arrange':
+  if a.get('trainingWindows'):
+   expected=a['trainingWindows']
+   if {int(w['handle']) for w in a['windows']}!={int(w['handle']) for w in expected}:raise ValueError('Training window set changed')
+   for w in expected:
+    h=int(w['handle']);ensure_window(h,int(w['pid']))
+    if not win32gui.IsWindowVisible(h) or win32gui.GetWindowText(h)!=w['title']:raise ValueError('Training window identity changed')
   result=[]
   for w in a['windows']:
    h=int(w['handle']);win32gui.ShowWindow(h,9);win32gui.SetWindowPos(h,0,int(w['x']),int(w['y']),int(w['width']),int(w['height']),0x14)
@@ -261,6 +302,8 @@ def desktop_handle(op,a):
   captures.clear();return {'windows':result,'verified':all(w['matched'] for w in result)}
  if op=='inspect':
   if a.get('pid'):ensure_window(int(a['handle']),int(a['pid']))
+  if a.get('expectedTitle') and win32gui.GetWindowText(int(a['handle']))!=a['expectedTitle']:raise ValueError('Training window identity changed')
+  if a.get('trainingWindowToken'):ensure_training_window(int(a['handle']),a['trainingWindowToken'])
   window=Desktop(backend='uia').window(handle=int(a['handle'])) if a.get('handle') else Desktop(backend='uia').window(title_re=a['title'])
   info=window_info(window.handle);controls=[]
   for c in window.descendants()[:400]:
@@ -273,8 +316,28 @@ def desktop_handle(op,a):
     controls.append(item)
    except Exception: pass
   return {**info,'controls':controls,'observedAt':time.time()}
+ if op=='readControl':
+  h=int(a['handle'])
+  if a.get('pid'):ensure_window(h,int(a['pid']))
+  if a.get('trainingWindowToken'):ensure_training_window(h,a['trainingWindowToken'])
+  window=Desktop(backend='uia').window(handle=h)
+  # Text controls can change their accessible name when edited. If no name
+  # was supplied, accept the type/automation ID only when exactly one matches.
+  matches=[c for c in window.descendants(control_type=str(a['controlType'])) if ('name' not in a or c.window_text()==str(a['name'])) and (not a.get('automationId') or c.element_info.automation_id==a['automationId'])]
+  if len(matches)!=1:raise ValueError('Target missing or ambiguous')
+  target=matches[0]
+  if getattr(target.element_info,'is_password',False):raise ValueError('Password controls cannot be read')
+  if a.get('pid'):ensure_window(h,int(a['pid']))
+  if a.get('trainingWindowToken'):ensure_training_window(h,a['trainingWindowToken'])
+  try:value=target.get_value()
+  except Exception:
+   try:value=target.iface_value.CurrentValue
+   except Exception:raise ValueError('This control does not expose a readable value')
+  info=window_info(h)
+  return {'handle':h,'pid':info['pid'],'name':target.window_text(),'controlType':str(a['controlType']),'value':str(value),'enabled':bool(target.is_enabled()),'observedAt':time.time()}
  if op=='control':
   if a.get('pid'):ensure_window(int(a['handle']),int(a['pid']))
+  if a.get('trainingWindowToken'):ensure_training_window(int(a['handle']),a['trainingWindowToken'])
   window=Desktop(backend='uia').window(handle=int(a['handle']));kwargs={'title':str(a['name']),'control_type':str(a['controlType'])}
   if a.get('automationId'):kwargs['auto_id']=a['automationId']
   if a.get('strict'):
@@ -284,9 +347,23 @@ def desktop_handle(op,a):
   else:
    control=window.child_window(**kwargs);control.wait('ready',timeout=5);target=control.wrapper_object()
   if getattr(target.element_info,'is_password',False):raise ValueError('Enter passwords yourself')
+  if a.get('trainingWindowToken'):ensure_training_window(int(a['handle']),a['trainingWindowToken'])
   action=a['action'];verified=False
   if action=='invoke':target.invoke()
-  elif action=='fill':target.set_edit_text(str(a['value']));verified=target.get_value()==str(a['value'])
+  elif action=='fill':
+   value=str(a['value'])
+   if not target.is_enabled():raise ValueError('Target control is disabled')
+   setter=getattr(target,'set_edit_text',None)
+   if callable(setter):setter(value)
+   else:
+    try:pattern=target.iface_value
+    except Exception:raise ValueError('Target control has no supported value-setting interface')
+    if pattern.CurrentIsReadOnly:raise ValueError('Target control is read-only')
+    pattern.SetValue(value)
+   try:verified=target.get_value()==value
+   except Exception:
+    try:verified=target.iface_value.CurrentValue==value
+    except Exception:verified=False
   elif action=='select':target.select(a.get('value')) if a.get('value') is not None else target.select()
   elif action=='toggle':
    desired=bool(a['value'])
@@ -297,10 +374,34 @@ def desktop_handle(op,a):
   elif action=='scroll':target.scroll(str(a.get('value','down')),'page',count=1)
   else:raise ValueError('Unsupported control action')
   captures.clear();return {'dispatched':True,'verified':verified}
+ if op=='monitors':
+  import win32api
+  monitors=[]
+  for index,(monitor,_,bounds) in enumerate(win32api.EnumDisplayMonitors()):
+   info=win32api.GetMonitorInfo(monitor)
+   monitors.append({'id':index,'bounds':list(bounds),'workArea':list(info['Work']),'primary':bool(info['Flags']&1)})
+  return {'monitors':monitors,'observedAt':time.time()}
  if op=='capture':
   from PIL import ImageGrab
   import io,uuid,hashlib
+  target=str(a.get('target') or 'window')
+  if a.get('expectedWindow') and target!='window':raise ValueError('Training capture must target its own window')
+  if target in ('desktop','monitor','region'):
+   user32=ctypes.windll.user32;virtual=[user32.GetSystemMetrics(76),user32.GetSystemMetrics(77),user32.GetSystemMetrics(76)+user32.GetSystemMetrics(78),user32.GetSystemMetrics(77)+user32.GetSystemMetrics(79)]
+   if target=='desktop':bounds=virtual
+   elif target=='monitor':
+    monitors=desktop_handle('monitors',{})['monitors'];index=int(a.get('monitorId',0))
+    if index<0 or index>=len(monitors):raise ValueError('Monitor no longer exists; inspect monitors again')
+    bounds=monitors[index]['bounds']
+   else:
+    bounds=a.get('bounds')
+    if not isinstance(bounds,list) or len(bounds)!=4 or any(not isinstance(x,int) for x in bounds):raise ValueError('Region requires four physical coordinates')
+    if bounds[0]<virtual[0] or bounds[1]<virtual[1] or bounds[2]>virtual[2] or bounds[3]>virtual[3] or bounds[0]>=bounds[2] or bounds[1]>=bounds[3]:raise ValueError('Region is outside the desktop')
+   img=ImageGrab.grab(bbox=tuple(bounds),all_screens=True);buffer=io.BytesIO();img.save(buffer,format='PNG')
+   return {'target':target,'bounds':bounds,'width':img.width,'height':img.height,'timestamp':time.time(),'inputAllowed':False,'imageDataUrl':'data:image/png;base64,'+base64.b64encode(buffer.getvalue()).decode('ascii')}
+  if target!='window':raise ValueError('Choose window, desktop, monitor or region')
   h=int(a.get('handle') or win32gui.GetForegroundWindow())
+  ensure_expected_window(h,a.get('expectedWindow'))
   if win32gui.IsIconic(h):raise ValueError('Restore the target window before visual interaction')
   # ImageGrab captures visible pixels. Reject obscured target windows rather than mislabel their pixels.
   if h!=win32gui.GetForegroundWindow():raise ValueError('Visual capture requires the target window in the foreground; use windows.focus first')
@@ -309,7 +410,11 @@ def desktop_handle(op,a):
   while len(captures)>8:captures.pop(next(iter(captures)))
   return {'captureId':capture_id,'handle':h,'bounds':bounds,'width':img.width,'height':img.height,'dpi':ctypes.windll.user32.GetDpiForWindow(h),'timestamp':time.time(),'imageDataUrl':'data:image/png;base64,'+base64.b64encode(buffer.getvalue()).decode('ascii')}
  if op=='focus':
-  h=int(a['handle']);return {'handle':h,'verified':focus_window(h)}
+  h=int(a['handle'])
+  if a.get('pid'):ensure_window(h,int(a['pid']))
+  if a.get('expectedTitle') and win32gui.GetWindowText(h)!=a['expectedTitle']:raise ValueError('Training window identity changed')
+  if a.get('trainingWindowToken'):ensure_training_window(h,a['trainingWindowToken'])
+  return {'handle':h,'verified':focus_window(h)}
  if op=='input':
   import hashlib
   from PIL import ImageGrab
@@ -317,6 +422,7 @@ def desktop_handle(op,a):
   capture=captures.get(a['captureId'])
   if not capture or time.time()-capture['time']>120:raise ValueError('Capture expired; observe again')
   h=capture['handle'];bounds=capture['bounds']
+  ensure_expected_window(h,a.get('expectedWindow'))
   if rect(h)!=bounds or win32gui.GetForegroundWindow()!=h:raise ValueError('Window geometry or focus changed; capture again')
   if hashlib.sha256(ImageGrab.grab(bbox=tuple(bounds),all_screens=True).tobytes()).hexdigest()!=capture['hash']:raise ValueError('Pixels changed since capture; observe again')
   def xy(p):
@@ -328,22 +434,22 @@ def desktop_handle(op,a):
   elif action=='doubleClick':mouse.double_click(coords=xy(a))
   elif action=='key':keyboard.send_keys(str(a['value']))
   elif action=='text':keyboard.send_keys(''.join('{'+c+'}' if c in '+^%~(){}' else c for c in str(a['value'])),with_spaces=True,pause=.001)
-  elif action=='stroke':
+  elif action in ('stroke','drag'):
+   import win32api
+   from pointer import perform_drag
    points=a['points']
    if not 2<=len(points)<=500:raise ValueError('Stroke needs 2-500 points')
-   mouse.press(coords=xy(points[0]))
-   try:
-    for point in points[1:]:
-     if rect(h)!=bounds or win32gui.GetForegroundWindow()!=h:raise ValueError('Window changed during stroke')
-     mouse.move(coords=xy(point));time.sleep(.005)
-   finally:mouse.release()
+   def validate_drag():
+    ensure_expected_window(h,a.get('expectedWindow'))
+    if rect(h)!=bounds or win32gui.GetForegroundWindow()!=h:raise ValueError('Window changed during stroke')
+   perform_drag(mouse,points,xy,validate_drag,win32api.GetCursorPos,time.sleep)
   else:raise ValueError('Unsupported input')
   captures.clear();return {'dispatched':True,'verified':False}
  raise ValueError('Unknown desktop operation')
 
 def handle(op, a):
  if op=='ping': return {'ok':True}
- if op in ['watch','windows','browserChallenge','browserNavigate','browsers','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost','knownFolders','appInspect']: return desktop_handle(op,a)
+ if op in ['watch','windows','browserChallenge','browserNavigate','browsers','apps','launch','arrange','inspect','readControl','control','capture','input','focus','monitors','muon_topmost','knownFolders','appInspect']: return desktop_handle(op,a)
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
  if op=='voices':

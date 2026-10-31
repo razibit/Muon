@@ -2,6 +2,7 @@ import {synthesizeTts,TtsProvider} from './tts';
 import {spawn,ChildProcessWithoutNullStreams} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import WebSocket from 'ws';
 import {parseEndPhrase} from './voice';
@@ -14,12 +15,14 @@ import {installBrowserHost} from './brain/browser-bridge';
 import {validateGraph,parseQuestionAnswer} from './brain/graph';
 import type {Question} from './brain/graph';
 import {spokenQuestion,spokenResult,splitSpeech} from './speech';
-import {killTree} from './brain/process';
+import {killTree,stopNativeBridge} from './brain/process';
 const root=process.env.AGENT_ROOT||process.cwd(),dataDir=process.env.AGENT_DATA||path.join(root,'user-data');
 fs.mkdirSync(dataDir,{recursive:true});
 if(process.env.AGENT_TEST!=='1')try{for(const line of fs.readFileSync(path.join(root,'.env'),'utf8').split(/\r?\n/)){const m=line.match(/^([A-Z_]+)=(.*)$/);if(m&&!process.env[m[1]])process.env[m[1]]=m[2];}}catch{}
 const emit=(event:string,data:any)=>process.send?.({event,data});
 let store:Store,brain:Runtime,tools:Tools;
+let brainClosing:Promise<void>|null=null;
+function closeBrain(){if(!brainClosing)brainClosing=brain.close();return brainClosing;}
 let native:ChildProcessWithoutNullStreams|null=null,nativeBuffer='',takeover:(()=>void)|null=null;
 const nativePending=new Map<string,{resolve:(x:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
 let voice:WebSocket|null=null,speaking=false,voiceProcessing=false,voiceRequested=false,voiceEpoch=0;
@@ -42,7 +45,7 @@ function spawnNative(){
  p.stdout.on('data',chunk=>{if(native!==p)return;nativeBuffer+=chunk.toString();let n;while((n=nativeBuffer.indexOf('\n'))>=0){const line=nativeBuffer.slice(0,n);nativeBuffer=nativeBuffer.slice(n+1);try{const m=JSON.parse(line);if(m.id){const req=nativePending.get(m.id);if(req){clearTimeout(req.timer);nativePending.delete(m.id);m.error?req.reject(new Error(m.error)):req.resolve(m.result);}}else if(m.event==='user_input'&&m.data.source==='physical')takeover?.();}catch{}}});
 }
 function nativeCall(op:string,args:any={},timeout=20000):Promise<any>{if(!native)spawnNative();const id=randomUUID();return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{nativePending.delete(id);void cancelNative();reject(new Error('Windows helper timed out'));},timeout);nativePending.set(id,{resolve,reject,timer});native!.stdin.write(JSON.stringify({id,op,args})+'\n');});}
-async function cancelNative(){const p=native;native=null;for(const req of nativePending.values()){clearTimeout(req.timer);req.reject(new Error('Windows helper cancelled'));}nativePending.clear();if(p)await killTree(p);if(process.platform==='win32')await new Promise<void>(resolve=>{const release=spawn('python',['-c','import ctypes; ctypes.windll.user32.mouse_event(4,0,0,0,0)'],{windowsHide:true,stdio:'ignore',env:nativeEnvironment()});release.on('exit',()=>resolve());release.on('error',()=>resolve());});}
+async function cancelNative(){const p=native;native=null;for(const req of nativePending.values()){clearTimeout(req.timer);req.reject(new Error('Windows helper cancelled'));}nativePending.clear();if(p)await stopNativeBridge(p);if(process.platform==='win32')await new Promise<void>(resolve=>{const release=spawn('python',['-c','import ctypes; ctypes.windll.user32.mouse_event(4,0,0,0,0)'],{windowsHide:true,stdio:'ignore',env:nativeEnvironment()});release.on('exit',()=>resolve());release.on('error',()=>resolve());});}
 function startWake(sensitivity:string){
  if(wakeProcess)stopWake();const model=process.env.MUON_WAKE_MODEL||path.join(root,'models','vosk-model-small-en-us-0.15');let wakeBuffer='';
  const proc=spawn('python',['-u',path.join(root,'python','wake.py'),model,sensitivity],{cwd:root,windowsHide:true});wakeProcess=proc;
@@ -198,6 +201,71 @@ async function dispatchTracked(op:string,a:any={}){if(op==='stop')return stopAct
 async function dispatch(op:string,a:any={}){switch(op){
  case 'state':return {tasks:await brain.list(),currentTask:brain.current,configured:!!process.env.MODEL_API_KEY,browser:tools.browser.connected,browserConfig:await store.call('config',{key:'browser'}),memory:await store.call('memory')};
  case 'submitTask':{const startGeneration=generation,browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)throw new Error('Task cancelled before execution');return (await brain.message(String(a.text||''),{browser,...a.context})).task||null;}
+ case 'trainingState':{const task=brain.current;return {configured:!!process.env.MODEL_API_KEY,browser:tools.browser.connected,currentTask:task?{id:task.id,status:task.status,request:task.request,training:task.context.training||null}:null};}
+ case 'trainingHealth':return store.call('integrity');
+ case 'trainingSubmit':{
+  const text=String(a.text||'').trim(),lessonId=String(a.lessonId||'');
+  if(!text||text.length>10000||!/^lesson-(0[1-9]|10)$/.test(lessonId)||!Array.isArray(a.criteria)||!a.criteria.length||a.criteria.length>30||a.criteria.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>120)||new Set(a.criteria).size!==a.criteria.length||!['live','fixture'].includes(a.environment))throw new Error('Training requires a lesson, task, environment, and distinct frozen criteria');
+  let trainingDocument:string|undefined,trainingFolder:string|undefined,fileCriteria:{source:string;destination:string;text:string}|undefined,layoutWindows:{id:string;handle:number;pid:number;title:string;bounds:number[]}[]|undefined,visualFixture:{handle:number;pid:number;title:string;receiptPath:string}|undefined,fixtureUrl:string|undefined,fixtureMessage:string|undefined,fixtureReceipt:string|undefined;
+  if(lessonId==='lesson-10'&&a.environment==='fixture'){
+   const url=String(a.fixtureUrl||''),message=String(a.fixtureMessage||''),match=url.match(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/muon-message-([a-f0-9]{32})$/),folder=path.resolve(os.tmpdir(),'MuonMessageLesson-'+(match?.[1]||'')),receipt=path.resolve(String(a.fixtureReceipt||'')),same=(x:string,y:string)=>process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;
+   if(!match||!text.includes(url)||!message||message.length>500||/[\r\n]/.test(message)||!text.includes(message)||!same(receipt,path.join(folder,'sent.txt'))||JSON.stringify([...a.criteria].sort())!==JSON.stringify(['fixture-receipt','fixture-send']))throw new Error('The messaging fixture needs its exact local URL, message, receipt, and frozen criteria.');
+   try{if(new URL(url).href!==url)throw new Error();}catch{throw new Error('The messaging fixture URL is invalid.');}
+   const info=fs.lstatSync(folder);if(!info.isDirectory()||info.isSymbolicLink()||!same(fs.realpathSync(folder),folder)||fs.existsSync(receipt))throw new Error('The local messaging fixture must have a clean receipt.');
+   fixtureUrl=url;fixtureMessage=message;fixtureReceipt=receipt;
+  }
+  if(lessonId==='lesson-03'&&a.environment==='live'){
+   const document=path.resolve(String(a.trainingDocument||'')),folder=path.resolve(os.tmpdir(),'MuonTraining');
+   const same=(x:string,y:string)=>process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;
+   if(!same(path.dirname(document),folder)||!/^Muon-Training-[a-f0-9]{32}\.txt$/i.test(path.basename(document))||!text.toLowerCase().includes(document.toLowerCase()))throw new Error('The Notepad lesson requires an explicitly requested isolated training document.');
+   const parent=fs.lstatSync(folder),file=fs.lstatSync(document);
+   if(!parent.isDirectory()||parent.isSymbolicLink()||!file.isFile()||file.isSymbolicLink()||file.size!==0||!same(fs.realpathSync(folder),folder))throw new Error('The isolated Notepad training document must be a new empty regular file.');
+   trainingDocument=document;
+  }
+  if(lessonId==='lesson-04'&&a.environment==='live'){
+   const folder=path.resolve(String(a.trainingFolder||'')),parent=path.resolve(os.tmpdir());
+   const same=(x:string,y:string)=>process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;
+   if(!same(path.dirname(folder),parent)||!/^MuonFileLesson-[a-f0-9]{32}$/i.test(path.basename(folder))||!text.toLowerCase().includes(folder.toLowerCase()))throw new Error('The file lesson requires an explicitly requested isolated training folder.');
+   const info=fs.lstatSync(folder);if(!info.isDirectory()||info.isSymbolicLink()||!same(fs.realpathSync(folder),folder)||fs.readdirSync(folder).length)throw new Error('The file lesson requires a new empty regular folder.');
+   trainingFolder=folder;
+   const spec=a.fileCriteria;
+   if(!spec||typeof spec.source!=='string'||typeof spec.destination!=='string'||typeof spec.text!=='string'||!spec.text||spec.text.length>500||![spec.source,spec.destination].every((n:string)=>/^[a-z0-9][a-z0-9 ._-]{0,80}\.txt$/i.test(n)&&text.includes(n))||spec.source.toLowerCase()===spec.destination.toLowerCase()||!text.includes(spec.text))throw new Error('Freeze the source, destination and exact text for the file exercise.');
+   fileCriteria={source:spec.source,destination:spec.destination,text:spec.text};
+  }
+  if(lessonId==='lesson-05'&&a.environment==='live'){
+   const list=a.layoutWindows;if(!Array.isArray(list)||list.length!==4||JSON.stringify([...a.criteria].sort())!==JSON.stringify(['window-1','window-2','window-3','window-4']))throw new Error('The layout lesson needs four distinct frozen window criteria.');
+   const actual=await nativeCall('windows') as any[],monitorInfo=await nativeCall('monitors') as any,monitor=monitorInfo.monitors?.find((m:any)=>m.id===a.monitorId);
+   if(!monitor||!Array.isArray(monitor.workArea)||monitor.workArea.length!==4)throw new Error('The requested monitor is unavailable.');
+   const [left,top,right,bottom]=monitor.workArea,midX=left+Math.floor((right-left)/2),midY=top+Math.floor((bottom-top)/2),quadrants=[[left,top,midX,midY],[midX,top,right,midY],[left,midY,midX,bottom],[midX,midY,right,bottom]];
+   const handles=new Set<number>(),rectangles=new Set<string>();
+   for(const item of list){
+    if(!item||!/^window-[1-4]$/.test(item.id)||!Number.isSafeInteger(item.handle)||!Number.isSafeInteger(item.pid)||typeof item.title!=='string'||!item.title.includes('Muon')||!text.includes(item.title)||!Array.isArray(item.bounds)||item.bounds.length!==4||!item.bounds.every(Number.isSafeInteger)||handles.has(item.handle))throw new Error('Invalid training window identity or bounds.');
+    const found=actual.find((w:any)=>w.handle===item.handle&&w.pid===item.pid&&w.title===item.title),key=JSON.stringify(item.bounds);
+    if(!found||!quadrants.some(q=>JSON.stringify(q)===key)||rectangles.has(key))throw new Error('Training windows or monitor bounds changed; inspect them again.');
+    handles.add(item.handle);rectangles.add(key);
+   }
+   if(new Set(list.map((x:any)=>x.id)).size!==4)throw new Error('Training window IDs must be distinct.');
+   layoutWindows=list.map((x:any)=>({id:x.id,handle:x.handle,pid:x.pid,title:x.title,bounds:x.bounds}));
+  }
+  if(['lesson-06','lesson-07'].includes(lessonId)&&a.environment==='live'){
+   const v=a.visualFixture,pattern=lessonId==='lesson-06'?/^Muon Visual Fixture ([a-f0-9]{32})$/i:/^Muon Drag Fixture ([a-f0-9]{32})$/i,match=typeof v?.title==='string'&&v.title.match(pattern),receipt=path.resolve(String(v?.receiptPath||''));
+   const folder=path.resolve(os.tmpdir(),(lessonId==='lesson-06'?'MuonVisualLesson-':'MuonDragLesson-')+(match?.[1]||'')),same=(x:string,y:string)=>process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y,expectedCriteria=lessonId==='lesson-06'?['visual-click','window-screenshot']:['drag-receipt','window-screenshot'];
+   if(!match||!Number.isSafeInteger(v.handle)||!Number.isSafeInteger(v.pid)||!same(path.dirname(receipt),folder)||path.basename(receipt)!=='receipt.txt'||!text.includes(v.title)||!text.toLowerCase().includes(receipt.toLowerCase())||JSON.stringify([...a.criteria].sort())!==JSON.stringify(expectedCriteria))throw new Error('The visual lesson needs its named isolated window and receipt.');
+   const info=fs.lstatSync(folder);if(!info.isDirectory()||info.isSymbolicLink()||!same(fs.realpathSync(folder),folder)||fs.existsSync(receipt))throw new Error('The visual training fixture is not in its clean initial state.');
+   const actual=await nativeCall('windows') as any[];if(!actual.some(w=>w.handle===v.handle&&w.pid===v.pid&&w.title===v.title))throw new Error('The visual training window changed; inspect it again.');
+   visualFixture={handle:v.handle,pid:v.pid,title:v.title,receiptPath:receipt};
+  }
+  const browser=await store.call('config',{key:'browser'}),training={runId:randomUUID(),lessonId,criteria:a.criteria,environment:a.environment,startedAt:new Date().toISOString(),...(trainingDocument?{trainingDocument}:{}),...(trainingFolder?{trainingFolder}:{}),...(fileCriteria?{fileCriteria}:{}),...(layoutWindows?{layoutWindows}:{}),...(visualFixture?{visualFixture}:{}),...(fixtureUrl?{fixtureUrl,fixtureMessage,fixtureReceipt}:{})};
+  return (await brain.message(text,{browser,__training:training})).task||null;
+ }
+ case 'trainingAnswer':{const t=await brain.get(String(a.taskId||''));if(!t?.context.training)throw new Error('Not a training task');return brain.answer(a.taskId,a.questionId,a.value,'trainer');}
+ case 'trainingGuidance':{if(!brain.current?.context.training)throw new Error('Not an active training task');return brain.message(String(a.text||''),{__trainerGuidance:true});}
+ case 'trainingRetryResource':return brain.retryTrainingResource(String(a.taskId||''));
+ case 'trainingInspect':{await brain.wait();const task=brain.current,allowed=['browser.observe','browser.element','browser.media','browser.capture','windows.inspect','windows.readControl','windows.monitors','screen.capture','files.inspect'];if(!task||task.id!==a.taskId||task.status!=='evaluating'||!task.context.training||!allowed.includes(a.tool))throw new Error('Independent inspection requires the current evaluating training task and a read-only tool');const signal=AbortSignal.timeout(30000);const result=await tools.run(a.tool,a.args||{},{taskId:task.id,signal,source:'agent',facts:{context:task.context},userAnswers:{},request:task.request,runId:task.context.training.runId,lessonId:task.context.training.lessonId},true);const id=randomUUID(),created=new Date().toISOString();await store.call('trainingEvidence',{id,taskId:task.id,created,tool:a.tool,content:JSON.parse(JSON.stringify(result,(key,value)=>key==='imageDataUrl'?undefined:value))});return {id,created,tool:a.tool,result};}
+ case 'trainingAssess':return brain.assessTraining(String(a.taskId||''),a.checks);
+ case 'trainingExtract':return brain.extractCompletedTraining(String(a.taskId||''));
+ case 'trainingEvents':return store.call('eventsPage',{taskId:String(a.taskId||''),after:a.after,limit:a.limit});
+ case 'trainingAssessments':return store.call('trainingAssessments',{taskId:String(a.taskId||'')});
  case 'recordUiTiming':{if(!['previewPaintMs','graphPaintMs'].includes(a.metric)||typeof a.taskId!=='string'||!Number.isFinite(a.latencyMs)||a.latencyMs<0||a.latencyMs>86400000)throw new Error('Invalid UI timing');if(!await brain.get(a.taskId))throw new Error('Task not found');await store.call('event',{taskId:a.taskId,kind:'timing.ui',data:{metric:a.metric,latencyMs:Math.round(a.latencyMs),from:'task-created',scope:'tasks-view'}});return true;}
  case 'answerQuestion':return brain.answer(a.taskId,a.questionId,a.value);
  case 'muonPromptTopmost':{const handle=Number(a.handle);if(!Number.isSafeInteger(handle)||handle<=0)throw new Error('Invalid Muon window handle.');return nativeCall('muon_topmost',{handle,ownerPid:process.ppid},5000);}
@@ -210,7 +278,7 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'getMemory':return store.call('memory');
  case 'forgetMemory':return store.call('memoryForget',a);
  case 'correctMemory':return store.call('remember',{...a,id:randomUUID(),source:'user',taskId:brain.current?.id||null});
- case 'browserBridgeStatus':return {profiles:await tools.browser.listProfiles(),associations:await tools.browserCoordinator.associations(),extensionPath:path.join(root,'browser-extension')};
+ case 'browserBridgeStatus':return {profiles:await tools.browser.listProfiles(),associations:await tools.browserCoordinator.associations(),extensionPath:path.join(root,'browser-extension'),connectionHealth:tools.browser.bridge?.health()||null};
  case 'setupBrowserBridge':return installBrowserHost(root,dataDir);
  case 'mapBrowserProfile':{if(!tools.browser.bridge)throw new Error('Browser bridge unavailable');const id=String(a.id||''),legacy=String(a.legacyProfile||''),pair=tools.browser.bridge.list().find(p=>p.id===id);if(!pair)throw new Error('That browser profile is not paired.');if(legacy&&!(await tools.browser.listProfiles()).some(p=>p.channel===pair.channel&&p.profile===legacy))throw new Error('Choose an installed profile.');return tools.browser.bridge.updateProfile(id,String(a.label||''),legacy);}
  case 'mapBrowserSite':case 'forgetBrowserSite':case 'configureBrowser':throw new Error('Browser configuration has been replaced by shared Memory and Diagnostics.');
@@ -234,7 +302,7 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'voiceStop':{voiceRequested=false;voiceEpoch++;voiceProcessing=false;clearVoiceTurn();speaking=!!activeSpeech;if(!activeSpeech)emit('voiceSpeaking',false);emit('voiceProcessing',false);const ws=voice;if(!ws)return null;await new Promise<void>(resolve=>{let done=false;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(voice===ws)voice=null;resolve();};const timer=setTimeout(()=>{ws.terminate();finish();},1500);ws.once('close',finish);if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'endStream'}));else{ws.terminate();finish();}});return null;}
  case 'speak':await queueSpeech(String(a.text));return null;
 
- case 'shutdown':voiceRequested=false;voiceEpoch++;cancelAllSpeech();stopWake();clearVoiceTurn();if(voice)voice.terminate();await brain.close();native?.kill();if(shell)await killTree(shell);setTimeout(()=>process.exit(0),100).unref();return null;
+ case 'shutdown':voiceRequested=false;voiceEpoch++;cancelAllSpeech();stopWake();clearVoiceTurn();if(voice)voice.terminate();await closeBrain();native?.kill();if(shell)await killTree(shell);setTimeout(()=>process.exit(0),100).unref();return null;
  default:throw new Error('Unknown operation');}}
 async function main(){
  store=new Store(path.join(dataDir,'brain.sqlite'));await store.ready;
@@ -249,6 +317,6 @@ async function main(){
  if(fs.existsSync(path.join(embeddingCache,'Xenova','all-MiniLM-L6-v2','751bff37182d3f1213fa05d7196b954e230abad9','onnx','model_quantized.onnx')))retriever.warm();
  brain=new Runtime(store,retriever,planner,tools,runtimeEvent);await brain.initialize();tools.browser.onProgress=message=>emit('reply',message);tools.browser.onUserStop=()=>{void brain.cancel().then(()=>emit('taskCancelled',{message:'Browser access stopped. Your browser remains open.'})).catch(()=>{});};
  process.on('message',async(msg:any)=>{try{const result=await dispatchTracked(msg.op,msg.args||{});if(msg.id)process.send?.({id:msg.id,result});}catch(e:any){if(msg.op==='submitTask')announce(String(e.message||e));if(msg.id)process.send?.({id:msg.id,error:e.message||String(e)});}});
- process.on('disconnect',()=>{void brain.close().finally(()=>{stopWake();native?.kill();shell?.kill();process.exit(0);});});emit('ready',true);
+ process.on('disconnect',()=>{void closeBrain().finally(()=>{stopWake();native?.kill();shell?.kill();process.exit(0);});});emit('ready',true);
 }
-main().catch(e=>{emit('fatal',e.message);process.exit(1);});
+main().catch(e=>{const message=String(e?.message||e);console.error('Agent startup failed:',message);if(process.send){const timer=setTimeout(()=>process.exit(1),250);timer.unref();process.send({event:'fatal',data:message},()=>process.exit(1));}else process.exit(1);});

@@ -22,7 +22,7 @@ export const nodeSchema = z.discriminatedUnion('kind',[
  z.object({...base,kind:z.literal('verify'),condition:predicateSchema,message:z.string().max(500),outcomeId:z.string().optional(),effects:z.array(z.string()).optional()}).strict(),
  z.object({...base,kind:z.literal('return'),values:z.record(z.unknown()),summary:z.string().max(1000)}).strict()
 ]);
-export const procedureSchema=z.object({id:z.string().min(1).max(100),version:z.number().int().positive(),title:z.string().min(1).max(200),description:z.string().min(1).max(2000),inputs:z.array(port).max(30),outputs:z.array(port).max(30),entry:name,entryPoints:z.array(name).max(20).default([]),nodes:z.array(nodeSchema).min(1).max(80),origin:z.enum(['learned','generated','repaired','fixture']).default('generated'),status:z.enum(['candidate','verified','stale']).default('candidate'),contract:z.object({version:z.number(),goalKey:z.string(),permittedTools:z.array(z.string()),resourcesKey:z.string().optional(),toolsKey:z.string().optional()}).optional()}).strict();
+export const procedureSchema=z.object({id:z.string().min(1).max(100),version:z.number().int().positive(),title:z.string().min(1).max(200),description:z.string().min(1).max(2000),inputs:z.array(port).max(30),outputs:z.array(port).max(30),entry:name,entryPoints:z.array(name).max(20).default([]),nodes:z.array(nodeSchema).min(1).max(80),origin:z.enum(['learned','generated','repaired','fixture']).default('generated'),status:z.enum(['candidate','verified','stale']).default('candidate'),trainingEnvironment:z.literal('fixture').optional(),contract:z.object({version:z.number(),goalKey:z.string().optional(),scope:z.enum(['local']).optional(),permittedTools:z.array(z.string()),resourcesKey:z.string().optional(),toolsKey:z.string().optional(),preconditions:z.array(predicateSchema).optional(),postconditions:z.array(predicateSchema).optional(),usedTools:z.array(z.object({name:z.string(),signature:z.string()}).strict()).optional()}).optional()}).strict();
 export type Procedure=z.infer<typeof procedureSchema>;
 export type GraphNode=Procedure['nodes'][number];
 export type Predicate=z.infer<typeof predicateSchema>;
@@ -112,6 +112,18 @@ export function parseQuestionAnswer(question:Question,raw:string):unknown{
 export function validateBindings(ports:Procedure['inputs'],values:Record<string,unknown>){
  for(const port of ports)if(!Object.hasOwn(values,port.name)||!accepts(port.type,values[port.name]))throw new Error(`Missing or invalid ${port.type} binding: ${port.name}`);
 }
+/** New frames start with empty locals: reject references not produced on every path. */
+export function validateDataflow(p:Procedure){
+ const byId=new Map(p.nodes.map(n=>[n.id,n])),entries=[p.entry,...p.entryPoints],reachable=new Set<string>(),stack=[...entries];
+ const edges=(n:GraphNode)=>[n.next,...(n.kind==='branch'?[n.otherwise]:[])].filter((x):x is string=>!!x);
+ while(stack.length){const id=stack.pop()!;if(reachable.has(id))continue;const node=byId.get(id);if(!node)continue;reachable.add(id);stack.push(...edges(node));}
+ const allOutputs=new Set(p.nodes.flatMap(n=>'output'in n?[n.output]:[])),incoming=new Map<string,string[]>();for(const id of reachable)incoming.set(id,[]);
+ for(const node of p.nodes)if(reachable.has(node.id))for(const dest of edges(node))if(reachable.has(dest))incoming.get(dest)!.push(node.id);
+ const ins=new Map<string,Set<string>>(),outs=new Map<string,Set<string>>();for(const id of reachable){ins.set(id,entries.includes(id)?new Set():new Set(allOutputs));outs.set(id,new Set(allOutputs));}
+ let changed=true;while(changed){changed=false;for(const id of reachable){const node=byId.get(id)!,pred=incoming.get(id)!;let nextIn:Set<string>;if(entries.includes(id)||!pred.length)nextIn=new Set();else{nextIn=new Set(outs.get(pred[0]));for(const other of pred.slice(1))for(const key of nextIn)if(!outs.get(other)!.has(key))nextIn.delete(key);}const nextOut=new Set(nextIn);if('output'in node)nextOut.add(node.output);const equal=(a:Set<string>,b:Set<string>)=>a.size===b.size&&[...a].every(x=>b.has(x));if(!equal(ins.get(id)!,nextIn)||!equal(outs.get(id)!,nextOut)){ins.set(id,nextIn);outs.set(id,nextOut);changed=true;}}}
+ const collect=(value:any,refs:string[])=>{if(!value||typeof value!=='object')return;if(Array.isArray(value)){value.forEach(v=>collect(v,refs));return;}if(typeof value.$ref==='string')refs.push(value.$ref);if(typeof value.ref==='string'&&typeof value.op==='string')refs.push(value.ref);for(const [key,item] of Object.entries(value))if(key!=='reconciliation')collect(item,refs);};
+ for(const node of p.nodes)if(reachable.has(node.id)){const refs:string[]=[];collect(node,refs);for(const reference of refs){const parts=reference.split('.');if(parts[0]==='locals'&&!ins.get(node.id)!.has(parts[1]))throw new Error(`Node ${node.id} references unbound local ${parts[1]}; observe or bind it on every path first.`);if(parts[0]==='inputs'&&!p.inputs.some(port=>port.name===parts[1]))throw new Error(`Node ${node.id} references undeclared input ${parts[1]}.`);}}
+}
 export function readRef(scope:any,ref:string):any{
  let value=scope;
  for(const key of ref.split('.')){if(['__proto__','prototype','constructor'].includes(key)||value===null||typeof value!=='object'||!Object.hasOwn(value,key))throw new Error(`Unbound reference: ${ref}`);value=value[key];}
@@ -166,7 +178,7 @@ export function validateGraph(raw:unknown,lookup?:(id:string,version:number)=>Pr
 
 export type Evidence={nodeId:string;kind:'observe'|'reason'|'call'|'action'|'ask';observedStep?:number;stale?:boolean;baseline?:boolean};
 export type Frame={id?:string;procedure:Procedure;nodeId:string;inputs:Record<string,any>;locals:Record<string,any>;visits:Record<string,number>;evidence?:Record<string,Evidence>;callerOutput?:string;callerNext?:string;callerResultPath?:string};
-export type TaskStatus='planning'|'running'|'investigating'|'waiting'|'paused'|'blocked'|'completed'|'cancelled';
+export type TaskStatus='planning'|'running'|'investigating'|'waiting'|'paused'|'blocked'|'evaluating'|'completed'|'cancelled';
 export type Question={id:string;taskId:string;nodeId:string;question:string;outputType:ValueType;options:string[];kind:'input'|'recovery'|'resource'|'browser-profile'|'browser-debug'|'memory';purpose?:'information'|'manual_action'|'demonstration'|'continue';choices?:{label:string;value:unknown}[];allowOther?:boolean;selection?:'single'|'multiple';inputSchema?:Record<string,unknown>;inputHint?:'text'|'multiline'|'file'|'folder'};
 export type Task={id:string;request:string;status:TaskStatus;createdAt:string;updatedAt:string;frames:Frame[];question:Question|null;result:any;error:string|null;steps:number;repairs:number;pendingAction:{nodeId:string;tool:string;args:any;at:string;frameId?:string;reconciliation?:z.infer<typeof reconciliation>}|null;planRevision:number;context:Record<string,any>;timings:Record<string,number>;intent?:IntentEnvelope;resources?:ResourceBinding[];recovery?:RecoveryState;outcomes?:OutcomeEvidence[]};
 

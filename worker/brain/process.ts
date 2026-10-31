@@ -1,5 +1,11 @@
 import {spawn,ChildProcess} from 'node:child_process';
 export async function killTree(proc:ChildProcess){if(proc.exitCode!==null||!proc.pid)return;if(process.platform==='win32')await new Promise<void>(resolve=>{const p=spawn('taskkill.exe',['/PID',String(proc.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});p.on('error',()=>{proc.kill();resolve();});p.on('exit',()=>resolve());});else proc.kill('SIGKILL');}
+// The Windows helper may have launched user applications. Stop only the
+// helper, never its process tree, so pausing cannot close those applications.
+export async function stopNativeBridge(proc:ChildProcess){
+ if(proc.exitCode!==null||proc.signalCode!==null||!proc.pid)return;
+ await new Promise<void>(resolve=>{let done=false;const finish=()=>{if(done)return;done=true;clearTimeout(timer);proc.removeListener('exit',finish);resolve();};const timer=setTimeout(finish,3000);proc.once('exit',finish);try{if(!proc.kill())finish();}catch{finish();}});
+}
 export class Processes {
  private children=new Set<ChildProcess>();
  async run(command:string,args:string[],input:string,signal:AbortSignal,cwd:string,timeout=30000){
