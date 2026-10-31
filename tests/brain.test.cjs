@@ -70,13 +70,13 @@ test('an ambiguous browser profile asks once, remembers the answer, and retries 
 test('choosing an unpaired browser profile pauses for setup without inventing a dispatched action',async t=>{
  const p=procedure([{id:'open',kind:'action',label:'Open site',tool:'browser.open',args:{url:'https://example.test/'},output:'opened',next:'done'},ret()]);let ready=false,confirmed=0;
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{'browser.open':(_a,c)=>{const setup=c.facts.context.browserSetupChoice;if(!setup)throw Object.assign(new Error('Which profile?'),{notDispatched:true,code:'BROWSER_PROFILE_CHOICE',origin:'https://example.test',choices:[{label:'School · needs setup',value:'setup:chrome:Profile%202'}]});assert.deepEqual(setup,{origin:'https://example.test',channel:'chrome',profile:'Profile 2'});if(!ready)throw Object.assign(new Error('Pair and link the profile first.'),{notDispatched:true,code:'BROWSER_PROFILE_SETUP',...setup});return {verified:true};},__confirmBrowserProfile:async()=>{confirmed++;}});
- await brain.submit('open my site');await brain.wait();const q=brain.current.question;await brain.answer(q.taskId,q.id,'setup:chrome:Profile%202');assert.equal(brain.current.status,'blocked');assert.equal(brain.current.pendingAction,null);assert.match(brain.current.error,/pair/i);assert.equal(confirmed,0);
- await brain.resume(brain.current.id);await brain.wait();assert.equal(brain.current.status,'blocked');assert.equal(brain.current.pendingAction,null);ready=true;await brain.resume(brain.current.id);await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(confirmed,0);
+ await brain.submit('open my site');await brain.wait();const q=brain.current.question;await brain.answer(q.taskId,q.id,'setup:chrome:Profile%202');assert.equal(brain.current.status,'waiting');assert.equal(brain.current.pendingAction,null);assert.match(brain.current.error,/pair/i);assert.equal(confirmed,0);
+ await brain.resume(brain.current.id);await brain.wait();assert.equal(brain.current.status,'waiting');assert.equal(brain.current.pendingAction,null);ready=true;const help=brain.current.question;await brain.answer(brain.current.id,help.id,'done');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(confirmed,0);
 });
 test('an offline paired profile blocks once rather than repeatedly opening browser windows',async t=>{
  const p=procedure([{id:'open',kind:'action',label:'Open site',tool:'browser.open',args:{url:'https://example.test/'},output:'opened',next:'done'},ret()]);let attempts=0,plans=0;
  const {brain}=await runtime(t,{plan:async()=>{plans++;return {procedure:p,inputs:{}};}},{'browser.open':()=>{attempts++;throw Object.assign(new Error('The paired extension did not connect.'),{notDispatched:true,code:'BROWSER_PROFILE_OFFLINE'});}});
- await brain.submit('open my site');await brain.wait();assert.equal(brain.current.status,'blocked');assert.equal(brain.current.pendingAction,null);assert.equal(attempts,1);assert.equal(plans,1);
+ await brain.submit('open my site');await brain.wait();assert.equal(brain.current.status,'waiting');assert.equal(brain.current.pendingAction,null);assert.equal(attempts,1);assert.equal(plans,1);
 });
 test('successful learned request reuses graph with no new planner call and refreshes observations',async t=>{
  let plans=0,reads=0;const p=procedure([{id:'read',kind:'observe',label:'Read current state',tool:'read',args:{},output:'state',next:'done'},ret({value:{$ref:'locals.state.value'}})],{outputs:[port('value','number')]});
@@ -139,16 +139,16 @@ test('a learned gap keeps caller input bindings when reused with a changed folde
 test('an uncertain action is blocked without replay; cancellation stops later nodes',async t=>{
  const p=procedure([{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);let writes=0;
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>{writes++;throw new Error('Connection lost after dispatch');}});
- await brain.submit('write');await brain.wait();assert.equal(brain.current.status,'blocked');assert.equal(writes,1);assert.equal(brain.current.pendingAction.tool,'write');await brain.cancel();assert.equal(brain.current.status,'cancelled');assert.equal(writes,1);
+ await brain.submit('write');await brain.wait();assert.equal(brain.current.status,'waiting');assert.equal(writes,1);assert.equal(brain.current.pendingAction.tool,'write');await brain.cancel();assert.equal(brain.current.status,'cancelled');assert.equal(writes,1);
 });
 test('runtime blocks completion after an unverified external effect',async t=>{
  const p=procedure([{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);
- const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>({verified:false})});await brain.submit('write');await brain.wait();assert.equal(brain.current.status,'blocked');
+ const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>({verified:false})});await brain.submit('write');await brain.wait();assert.equal(brain.current.status,'waiting');
 });
 test('restart recovers interrupted task as paused and never dispatches work automatically',async t=>{
  const {brain,store,calls}=await runtime(t,{plan:async()=>{throw new Error('Should not plan on startup');}});
  await store.call('saveTask',{task:{id:'interrupted',status:'running',updatedAt:new Date().toISOString(),frames:[],pendingAction:{tool:'write'},question:null}});await brain.initialize();assert.equal((await brain.get('interrupted')).status,'paused');assert.equal(calls.length,0);
- await assert.rejects(brain.submit('second task'),/current task/);
+ await brain.submit('second task');await brain.wait();assert.equal((await store.call('task',{id:'interrupted'})).status,'paused');
 });
 test('restart clears the old offline-profile connection warning without replaying page actions',async t=>{
  const {brain,store,calls}=await runtime(t,{plan:async()=>{throw new Error('No planning expected');}});
@@ -165,7 +165,7 @@ test('resuming an old offline connection defers selection until the website is o
 test('an old observation cannot verify a later effect',async t=>{
  const p=procedure([{id:'read',kind:'observe',label:'Before',tool:'read',args:{},output:'state',next:'write'},{id:'write',kind:'action',label:'Change',tool:'write',args:{},output:'effect',next:'check'},{id:'check',kind:'verify',label:'Check',condition:{ref:'locals.state.ok',op:'truthy'},message:'Not proven',next:'done'},ret()]);
  let plans=0;const {brain}=await runtime(t,{plan:async()=>{if(plans++)throw new Error('No repair fixture');return {procedure:p,inputs:{}};}},{read:()=>({ok:true}),write:()=>({verified:false})});
- await brain.submit('change');await brain.wait();assert.equal(brain.current.status,'blocked');assert.ok(brain.current.context.unverified.length);
+ await brain.submit('change');await brain.wait();assert.equal(brain.current.status,'waiting');assert.ok(brain.current.context.unverified.length);
 });
 
 test('a fresh observation verifies a dispatched effect',async t=>{
@@ -184,19 +184,19 @@ test('browser text verification must select the text field of the page observati
 test('a failed browser verification cannot be replaced by a generated success',async t=>{
  const p=procedure([{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'Read result',tool:'browser.observe',args:{},output:'page',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.page.text',op:'contains',value:'background check'},message:'Expected result missing',next:'done'},ret()]);
  let plans=0;const {brain}=await runtime(t,{plan:async()=>{plans++;return {procedure:p,inputs:{}};}},{'browser.act':()=>({verified:false}),'browser.observe':()=>({text:'Waiting'})});
- await brain.submit('check browser result');await brain.wait();assert.equal(brain.current.status,'blocked');assert.match(brain.current.error,/Expected result missing/);assert.equal(brain.current.result,null);assert.equal(plans,1);
+ await brain.submit('check browser result');await brain.wait();assert.equal(brain.current.status,'waiting');assert.match(brain.current.error,/Expected result missing/);assert.equal(brain.current.result,null);assert.equal(plans,1);
 });
 
 test('model interpretation alone cannot verify an unverified browser action',async t=>{
  const p=procedure([{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'Read result',tool:'browser.observe',args:{},output:'page',next:'interpret'},{id:'interpret',kind:'reason',label:'Interpret',instruction:'Extract result',context:{page:{$ref:'locals.page'}},output:'result',outputType:'string',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.result',op:'equals',value:'background check'},message:'Expected result missing',next:'done'},ret()]);
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}}),reason:async()=> 'background check'},{'browser.act':()=>({verified:false}),'browser.observe':()=>({text:'Waiting'})});
- await brain.submit('check browser interpretation');await brain.wait();assert.equal(brain.current.status,'blocked');assert.match(brain.current.error,/directly against a fresh page or tab observation/);assert.equal(brain.current.result,null);
+ await brain.submit('check browser interpretation');await brain.wait();assert.equal(brain.current.status,'waiting');assert.match(brain.current.error,/directly against a fresh page or tab observation/);assert.equal(brain.current.result,null);
 });
 
 test('a tab listing alone cannot verify a page action',async t=>{
  const p=procedure([{id:'click',kind:'action',label:'Click',tool:'browser.act',args:{},output:'clicked',next:'read'},{id:'read',kind:'observe',label:'List tabs',tool:'browser.tabs',args:{},output:'tabs',next:'check'},{id:'check',kind:'verify',label:'Check result',condition:{ref:'locals.tabs.open',op:'truthy'},message:'Expected result missing',next:'done'},ret()]);
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{'browser.act':()=>({verified:false}),'browser.tabs':()=>({open:true})});
- await brain.submit('check page action');await brain.wait();assert.equal(brain.current.status,'blocked');assert.match(brain.current.error,/current page/);assert.equal(brain.current.result,null);
+ await brain.submit('check page action');await brain.wait();assert.equal(brain.current.status,'waiting');assert.match(brain.current.error,/current page/);assert.equal(brain.current.result,null);
 });
 
 test('answering a paused question refreshes dependent observations without replaying writes',async t=>{

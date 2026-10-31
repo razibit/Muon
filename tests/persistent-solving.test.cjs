@@ -1,0 +1,102 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {randomUUID}=require('node:crypto');
+const {Store}=require('../dist/worker/brain/store.cjs');
+const {Runtime}=require('../dist/worker/brain/runtime.cjs');
+const {MetaPlanner}=require('../dist/worker/brain/model.cjs');
+const {validateGraph}=require('../dist/worker/brain/graph.cjs');
+const {verifyOutcome}=require('../dist/worker/brain/verification.cjs');
+const {failureFingerprint,stableEvidence,digest}=require('../dist/worker/brain/contracts.cjs');
+const done={id:'done',kind:'return',label:'Done',values:{},summary:'An untrusted static success claim'};
+const graph=nodes=>validateGraph({id:randomUUID(),version:1,title:'Test procedure',description:'Controlled test procedure',entry:nodes[0].id,inputs:[],outputs:[],nodes});
+const appIntent=(extra={})=>({kind:'task',contextDependent:false,request:'Open Example',reply:'',corrections:[],goal:{objective:'Open Example',resources:[{id:'app',kind:'application',query:'Example',include:[],exclude:[]}],outcomes:[{id:'opened',kind:'app_open',resourceId:'app',description:'Selected Example application is open'}],permittedTools:['apps.find','apps.launch','apps.inspect']},...extra});
+const appGraph=()=>graph([
+ {id:'launch',kind:'action',label:'Launch selected app',tool:'apps.launch',args:{target:{$ref:'context.resources.app.value.target'}},output:'launch',next:'inspect'},
+ {id:'inspect',kind:'observe',label:'Inspect identity',tool:'apps.inspect',args:{target:{$ref:'context.resources.app.value.target'}},output:'window',next:'verify'},
+ {id:'verify',kind:'verify',label:'Verify selected app',condition:{ref:'locals.window.matched',op:'equals',value:true},message:'Selected app is not open',outcomeId:'opened',effects:['launch'],next:'done'},done]);
+async function setup(t,planner,operations={}){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-persistent-test-')),store=new Store(path.join(dir,'brain.sqlite'));await store.ready;
+ const calls=[],events=[],host={catalog:()=>Object.keys(operations).map(name=>({name,effect:name==='apps.launch'||name==='files.create'?'write':'read',description:name,parameters:{}})),run:async(name,args,context)=>{calls.push({name,args});if(!operations[name])throw new Error('No test capability '+name);return operations[name](args,context);},startTask:async()=>{},endTask:async()=>{},cancel:async()=>{},close:async()=>{}};
+ const brain=new Runtime(store,{search:async()=>[],index:async()=>{},close:async()=>{}},planner,host,(event,data)=>events.push({event,data:structuredClone(data)}));await brain.initialize();
+ t.after(async()=>{await brain.close();assert.equal(path.dirname(dir),os.tmpdir());fs.rmSync(dir,{recursive:true,force:true});});return {brain,store,calls,events,dir};
+}
+test('reasoning supplies its contract, corrects a wrong type once, and distinguishes missing evidence',async()=>{
+ const calls=[],events=[],store={call:async(op,args)=>events.push(args)};
+ const planner=new MetaPlanner(async(_s,p,schema)=>{calls.push({p,schema});return {status:'resolved',value:calls.length===1?{path:'private'}:'observed-path',message:''};},store);
+ assert.equal(await planner.reason('Resolve path',{},new AbortController().signal,'t',{type:'string'}),'observed-path');assert.equal(calls.length,2);assert.equal(calls[0].schema.properties.value.anyOf[0].type,'string');assert.match(calls[1].p.validationError,/received object/);assert.doesNotMatch(JSON.stringify(events),/private|observed-path/);
+ const missing=new MetaPlanner(async()=>({status:'needs_information',value:null,message:'Observe known folders'}),store);await assert.rejects(missing.reason('path',{},new AbortController().signal,'t',{type:'string'}),e=>e.code==='INFORMATION_MISSING');
+ let malformed=0;const broken=new MetaPlanner(async()=>{malformed++;throw new SyntaxError('bad JSON');},store);await assert.rejects(broken.reason('path',{},new AbortController().signal,'t',{type:'string'}),e=>e.code==='REASON_CONTRACT');assert.equal(malformed,2);
+});
+test('greetings create no graphs; ambiguous choices and explicit corrections persist independently of temporary overrides',async t=>{
+ const regular={name:'Example',target:'app:regular',id:'regular'},beta={name:'Example Beta',target:'app:beta',id:'beta'};let opened='',plans=0,routes=0;
+ const planner={route:async text=>{routes++;if(text==='hi')return {kind:'conversation',reply:'Hello',request:'',corrections:[]};const intent=appIntent();if(text.includes('not Beta')){intent.kind='correction';intent.corrections=[{resourceId:'app',temporary:false}];intent.goal.resources[0].exclude=['Beta'];}else if(text.includes('Beta'))intent.goal.resources[0].include=['Beta'];return intent;},plan:async()=>{plans++;return {procedure:appGraph(),inputs:{}}}};
+ const {brain,store}=await setup(t,planner,{'apps.find':()=>({apps:[regular,beta]}),'apps.launch':a=>{opened=a.target;return {verified:false}},'apps.inspect':a=>({matched:opened===a.target,target:a.target,windows:[{handle:42}]})});
+ await brain.message('hi');assert.equal((await brain.list()).length,0);assert.equal(plans,0);
+ await brain.message('open Example');await brain.wait();assert.equal(brain.current.question.kind,'resource');const choice=brain.current.question;await brain.answer(choice.taskId,choice.id,beta);await brain.wait();assert.equal(opened,beta.target);assert.equal(brain.current.status,'completed');
+ await brain.message('open Example not Beta');await brain.wait();assert.equal(opened,regular.target);assert.equal(brain.current.status,'completed');assert.ok((await store.call('memory')).facts.some(f=>f.value.id==='regular'));
+ await brain.message('open Example Beta');await brain.wait();assert.equal(opened,beta.target);
+ await brain.message('open Example');await brain.wait();assert.equal(opened,regular.target);assert.equal(brain.current.status,'completed');const count=plans,routeCount=routes;
+ await brain.message('open Example');await brain.wait();assert.equal(plans,count);assert.equal(routes,routeCount);assert.doesNotMatch(brain.current.result.summary,/untrusted/);
+});
+test('a new message suspends a waiting task, preserves its exact question, and permits resuming it',async t=>{
+ const planner={route:async text=>({kind:'task',request:text,reply:'',corrections:[]}),plan:async task=>({procedure:task.request==='first'?graph([{id:'ask',kind:'ask',label:'Ask',question:'Which file?',output:'answer',outputType:'string',next:'done'},done]):graph([done]),inputs:{}})};
+ const {brain}=await setup(t,planner);await brain.message('first');await brain.wait();const first=structuredClone(brain.current);
+ await brain.message('second');await brain.wait();assert.equal(brain.current.status,'completed');assert.equal((await brain.get(first.id)).status,'paused');assert.equal((await brain.get(first.id)).question.id,first.question.id);
+ await brain.resume(first.id);assert.equal(brain.current.question.id,first.question.id);await brain.answer(first.id,first.question.id,'answer');await brain.wait();assert.equal(brain.current.status,'completed');
+});
+test('step 7 recovery replaces dependent continuation and retains earlier writes and goal evidence',async t=>{
+ let writes=0,plans=0;const intended='C:\\redirected\\result.txt';
+ const initial=graph([{id:'write',kind:'action',label:'Create file',tool:'files.create',args:{path:intended,text:''},output:'created',next:'s2'},...Array.from({length:5},(_,i)=>({id:'s'+(i+2),kind:'observe',label:'Observe prerequisite',tool:'probe',args:{},output:'p'+i,next:i===4?'bad':'s'+(i+3)})),{id:'bad',kind:'reason',label:'Resolve upstream path',instruction:'path',context:{},output:'path',outputType:'string',next:'s8'},...Array.from({length:7},(_,i)=>({id:'s'+(i+8),kind:'observe',label:'Remaining prerequisite',tool:'probe',args:{},output:'later'+i,next:i===6?'done':'s'+(i+9)})),done]);assert.equal(initial.nodes.length,15);
+ const repaired=graph([{id:'inspect',kind:'observe',label:'Inspect corrected target',tool:'files.inspect',args:{path:intended},output:'file',next:'verify'},{id:'verify',kind:'verify',label:'Verify original write',condition:{ref:'locals.file.exists',op:'equals',value:true},message:'File absent',outcomeId:'file',effects:['write'],next:'done'},done]);
+ const intent={kind:'task',request:'Create the requested file',reply:'',corrections:[],goal:{objective:'Create requested file',resources:[],outcomes:[{id:'file',kind:'file_exists',description:'Requested file exists'}],permittedTools:['files.create','files.inspect','probe']}};
+ const planner={route:async()=>intent,plan:async()=>({procedure:plans++?repaired:initial,inputs:{}}),reason:async()=>{throw new Error('Information missing: upstream directory was guessed')},recover:async()=>({kind:'investigate',strategy:'Inspect actual file target',instruction:'Inspect the created path and update its dependent verification',purpose:'information'})};
+ const {brain}=await setup(t,planner,{'files.create':()=>{writes++;return {verified:false}},'files.inspect':a=>({path:a.path,exists:true,isFile:true}),probe:()=>({ok:true})});await brain.message('create');await brain.wait();assert.equal(brain.current.status,'completed',brain.current.error);assert.equal(writes,1);assert.equal(brain.current.repairs,1);assert.equal(brain.current.outcomes.length,1);assert.equal(brain.current.context.unverified.length,0);
+});
+test('renamed equivalent failures retain their fingerprint; repeated operations lead to actionable assistance',async t=>{
+ assert.equal(failureFingerprint('wrong type',{kind:'reason',id:'a'}),failureFingerprint('wrong type',{kind:'reason',id:'renamed'}));assert.equal(digest(stableEvidence({observedAt:1,value:2})),digest(stableEvidence({observedAt:99,value:2})));
+ let calls=0;const planner={plan:async()=>({procedure:graph([{id:'read',kind:'observe',label:'Read unavailable target',tool:'probe',args:{},output:'value',next:'done'},done]),inputs:{}}),recover:async()=>{calls++;return {kind:'investigate',strategy:'Same source',instruction:'Try source again',purpose:'information'}}};
+ const {brain}=await setup(t,planner,{probe:()=>{throw new Error('Unavailable')}});await brain.submit('read');await brain.wait();assert.equal(brain.current.status,'waiting');assert.ok(brain.current.question.question);assert.ok(calls<=3);assert.ok(brain.current.recovery.attempts.length>=2);
+});
+test('a generic observation, an unrelated app, and a false file result cannot prove completion',()=>{
+ const p=appGraph(),node=p.nodes.find(n=>n.kind==='verify'),frame={id:'frame',procedure:p,locals:{window:{matched:true}},evidence:{window:{nodeId:'inspect',kind:'observe',observedStep:2}}};
+ const task={intent:appIntent(),resources:[{id:'app',value:{target:'selected'}}],context:{resources:{app:{value:{target:'wrong'}}},unverified:[]},steps:3};
+ assert.throws(()=>verifyOutcome(task,frame,{...node,effects:[]},{locals:frame.locals,context:task.context}),/identity/);
+ assert.throws(()=>verifyOutcome(task,frame,{...node,condition:{ref:'locals.window',op:'truthy'}},{locals:frame.locals,context:task.context}),/observation object/);
+});
+test('intermediate effect verification does not satisfy the separate task outcome',()=>{
+ const observe={id:'read',kind:'observe',label:'Read intermediate file',tool:'files.inspect',args:{path:'C:\\intermediate.txt'},output:'file',next:'verify'};
+ const verify={id:'verify',kind:'verify',label:'Verify intermediate effect',condition:{ref:'locals.file.exists',op:'equals',value:true},message:'Intermediate file missing',effects:['write'],next:'done'};
+ const p=graph([observe,verify,done]),frame={id:'frame',procedure:p,locals:{file:{path:'C:\\intermediate.txt',exists:true,isFile:true}},evidence:{file:{kind:'observe',nodeId:'read',observedStep:3}}};
+ const task={intent:{goal:{outcomes:[{id:'final-file',kind:'file_exists',target:'final.txt',description:'Final file exists'}]}},steps:4,context:{unverified:[{id:'effect',nodeId:'write',frameId:'frame',tool:'files.create',args:{path:'C:\\intermediate.txt'},step:1}]}};
+ const result=verifyOutcome(task,frame,verify,{locals:frame.locals});assert.deepEqual(result.effectIds,['effect']);assert.notEqual(result.outcomeId,'final-file');assert.throws(()=>verifyOutcome(task,frame,{...verify,outcomeId:'final-file'},{locals:frame.locals}),/requested filename/);
+});
+test('a new voice command survives a changed question, while a stale answer is rejected',async t=>{
+ const planner={route:async text=>({kind:text==='an answer'?'answer':'task',request:text,reply:'',corrections:[]}),plan:async task=>({procedure:task.request==='first'?graph([{id:'ask',kind:'ask',label:'Ask',question:'Which file?',output:'answer',outputType:'string',next:'done'},done]):graph([done]),inputs:{}})};
+ const {brain}=await setup(t,planner);await brain.message('first');await brain.wait();const first=brain.current.id;
+ await assert.rejects(brain.message('an answer',{},null),/question changed/);assert.equal(brain.current.status,'waiting');
+ await brain.message('second',{},null);await brain.wait();assert.equal(brain.current.status,'completed');assert.equal((await brain.get(first)).status,'paused');
+});
+test('uncertain file creation is inspected and reconciled without repeating the write',async t=>{
+ let writes=0,exists=false;const target='C:\\fixture\\unique.txt';const p=graph([{id:'write',kind:'action',label:'Create',tool:'files.create',args:{path:target,text:'data'},output:'created',next:'inspect'},{id:'inspect',kind:'observe',label:'Inspect',tool:'files.inspect',args:{path:target},output:'file',next:'verify'},{id:'verify',kind:'verify',label:'Check',condition:{ref:'locals.file.exists',op:'equals',value:true},message:'Missing file',next:'done'},done]);
+ const {brain}=await setup(t,{plan:async()=>({procedure:p,inputs:{}})},{'files.create':()=>{writes++;exists=true;throw new Error('Connection lost after dispatch')},'files.inspect':()=>({path:target,exists,isFile:true,text:'data'})});await brain.submit('create');await brain.wait();assert.equal(brain.current.status,'completed',brain.current.error);assert.equal(writes,1);assert.equal(brain.current.pendingAction,null);
+});
+test('human Done is followed by inspection and cannot prove an absent outcome',async t=>{
+ let present=false,inspections=0,writes=0,plans=0;
+ const verify={id:'verify',kind:'verify',label:'Verify result',condition:{ref:'locals.file.exists',op:'equals',value:true},message:'File absent',outcomeId:'file',effects:['write'],next:'done'};
+ const observe={id:'inspect',kind:'observe',label:'Inspect file',tool:'files.inspect',args:{path:'C:\\result.txt'},output:'file',next:'verify'};
+ const initial=graph([{id:'write',kind:'action',label:'Write',tool:'files.create',args:{path:'C:\\result.txt'},output:'written',next:'inspect'},observe,verify,done]);
+ const planner={plan:async()=>({procedure:plans++?graph([observe,verify,done]):initial,inputs:{}}),recover:async()=>present?{kind:'investigate',strategy:'Inspect manual result',instruction:'Inspect the requested file',purpose:'information'}:{kind:'help',strategy:'Manual assistance',instruction:'',question:'Please restore access to the selected folder, then choose Done.',purpose:'manual_action'}};
+ const {brain}=await setup(t,planner,{'files.create':()=>{writes++;return {verified:false}},'files.inspect':()=>{inspections++;return {path:'C:\\result.txt',exists:present,isFile:present}}});
+ await brain.submit('create file');await brain.wait();assert.equal(brain.current.question.purpose,'manual_action');let q=brain.current.question;await brain.answer(q.taskId,q.id,'done');await brain.wait();assert.equal(brain.current.status,'waiting');assert.equal(brain.current.result,null);present=true;q=brain.current.question;await brain.answer(q.taskId,q.id,'done');await brain.wait();assert.equal(brain.current.status,'completed');assert.ok(inspections>=2);assert.equal(writes,1);
+});
+test('model-call investigation limit checkpoints and excludes human waiting',async t=>{
+ let meter;const planner={setBudget:m=>meter=m,plan:async()=>{throw new Error('Invalid graph')},recover:async task=>{for(let i=0;i<21;i++)await meter(task.id);throw new Error('Should not reach here')}};
+ const {brain}=await setup(t,planner);await brain.submit('investigate');await brain.wait();assert.equal(brain.current.status,'waiting');assert.equal(brain.current.question.purpose,'continue');assert.equal(brain.current.recovery.calls,20);assert.equal(brain.current.recovery.startedAt,0);const elapsed=brain.current.recovery.activeMs;await new Promise(r=>setTimeout(r,30));assert.equal(brain.current.recovery.activeMs,elapsed);assert.equal(brain.current.question.choices[1].value,'defer');
+});
+test('versioned migration backs up historical tasks and records reported blocks separately',async()=>{
+ const {DatabaseSync}=require('node:sqlite');const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-migration-test-')),file=path.join(dir,'brain.sqlite');let store=new Store(file);await store.ready;
+ const historical={id:'historical',status:'cancelled',updatedAt:'2026-10-30T12:00:00Z',request:'Old task',context:{},frames:[]};await store.call('saveTask',{task:historical});await store.close();
+ const old=new DatabaseSync(file);old.exec('DELETE FROM schema_version WHERE version=2; DROP TABLE intent_routes; DROP TABLE recovery_experiences; DROP TABLE task_reports');old.close();
+ try{store=new Store(file);await store.ready;assert.equal((await store.call('task',{id:'historical'})).status,'cancelled');await store.call('recordTaskReport',{taskIds:['historical'],source:'explicit-user-report',classification:'blocked-before-cancellation'});const reports=await store.call('taskReports');assert.equal(reports[0].classification,'blocked-before-cancellation');const backup=fs.readdirSync(dir).find(n=>n.includes('before-contract-v2'));assert.ok(backup);const copy=new DatabaseSync(path.join(dir,backup),{readOnly:true});assert.equal(copy.prepare('SELECT status FROM tasks WHERE id=?').get('historical').status,'cancelled');assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check,'ok');copy.close();}finally{await store.close();assert.equal(path.dirname(dir),os.tmpdir());fs.rmSync(dir,{recursive:true,force:true});}
+});

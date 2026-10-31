@@ -1,0 +1,249 @@
+{
+  "date": "2026-10-31",
+  "scope": "Windows, configured live model, actual known-folder and installed-app APIs; separate acceptance database; test harness supplies observed resource choices",
+  "automated": {
+    "passed": 118,
+    "failed": 0,
+    "command": "npm test"
+  },
+  "controlledChecks": [
+    "real Chrome/MCP on a local page",
+    "Windows UIA and screenshot input on an owned form",
+    "isolated Electron question, mascot and voice UI"
+  ],
+  "liveCases": [
+    {
+      "case": "hi",
+      "status": "conversation",
+      "elapsedMs": 4361,
+      "phases": [],
+      "taskLinkedModelCalls": 0
+    },
+    {
+      "case": "Desktop",
+      "status": "completed",
+      "elapsedMs": 39669,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 1
+        },
+        {
+          "phase": "resources",
+          "latencyMs": 10
+        },
+        {
+          "phase": "template",
+          "latencyMs": 1
+        },
+        {
+          "phase": "retrieval",
+          "latencyMs": 0
+        },
+        {
+          "phase": "modelAndValidation",
+          "latencyMs": 31842
+        },
+        {
+          "phase": "register",
+          "latencyMs": 5
+        }
+      ],
+      "error": null,
+      "taskLinkedModelCalls": 3
+    },
+    {
+      "case": "Desktop independent filesystem verification",
+      "status": "passed",
+      "knownFolderApi": true
+    },
+    {
+      "case": "Open WhatsApp",
+      "status": "waiting",
+      "elapsedMs": 8628,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 1
+        }
+      ],
+      "error": null,
+      "question": "Which WhatsApp should I use? I will remember your choice.",
+      "taskLinkedModelCalls": 0
+    },
+    {
+      "case": "Open WhatsApp, not WhatsApp Beta",
+      "status": "completed",
+      "elapsedMs": 38296,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 0
+        },
+        {
+          "phase": "resources",
+          "latencyMs": 1658
+        },
+        {
+          "phase": "template",
+          "latencyMs": 1
+        },
+        {
+          "phase": "retrieval",
+          "latencyMs": 1
+        },
+        {
+          "phase": "modelAndValidation",
+          "latencyMs": 26096
+        },
+        {
+          "phase": "register",
+          "latencyMs": 4
+        }
+      ],
+      "error": null,
+      "taskLinkedModelCalls": 3
+    },
+    {
+      "case": "Open WhatsApp Beta",
+      "status": "completed",
+      "elapsedMs": 18981,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 0
+        },
+        {
+          "phase": "resources",
+          "latencyMs": 3701
+        },
+        {
+          "phase": "template",
+          "latencyMs": 1
+        },
+        {
+          "phase": "retrieval",
+          "latencyMs": 1
+        },
+        {
+          "phase": "modelAndValidation",
+          "latencyMs": 6440
+        },
+        {
+          "phase": "register",
+          "latencyMs": 2
+        }
+      ],
+      "error": null,
+      "taskLinkedModelCalls": 1
+    },
+    {
+      "case": "Open WhatsApp",
+      "status": "completed",
+      "elapsedMs": 15363,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 1
+        },
+        {
+          "phase": "resources",
+          "latencyMs": 3435
+        },
+        {
+          "phase": "template",
+          "latencyMs": 1
+        },
+        {
+          "phase": "retrieval",
+          "latencyMs": 1
+        },
+        {
+          "phase": "modelAndValidation",
+          "latencyMs": 8465
+        },
+        {
+          "phase": "register",
+          "latencyMs": 4
+        }
+      ],
+      "error": null,
+      "taskLinkedModelCalls": 1
+    },
+    {
+      "case": "Open WhatsApp",
+      "status": "completed",
+      "elapsedMs": 6746,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 0
+        },
+        {
+          "phase": "resources",
+          "latencyMs": 3304
+        }
+      ],
+      "error": null,
+      "taskLinkedModelCalls": 0
+    },
+    {
+      "case": "hi",
+      "status": "conversation",
+      "elapsedMs": 5513,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 0
+        },
+        {
+          "phase": "resources",
+          "latencyMs": 3304
+        }
+      ],
+      "error": null,
+      "taskLinkedModelCalls": 0
+    },
+    {
+      "case": "Open Chrome",
+      "status": "waiting",
+      "elapsedMs": 8253,
+      "phases": [
+        {
+          "phase": "binding",
+          "latencyMs": 1
+        }
+      ],
+      "error": null,
+      "question": "Which Chrome should I use? I will remember your choice.",
+      "taskLinkedModelCalls": 0
+    },
+    {
+      "case": "greeting followed by command",
+      "status": "passed"
+    }
+  ],
+  "productionMigration": {
+    "schemaVersion": 2,
+    "consistentBackupVerified": true,
+    "preserved": {
+      "tasks": 85,
+      "procedures": 180,
+      "facts": 1,
+      "entities": 11
+    },
+    "reportedBlockedCancellations": 40
+  },
+  "limits": [
+    "Live lookup used the SQLite procedure catalog, not a vector benchmark",
+    "No physical-microphone or arbitrary authenticated-site claim",
+    "Later voice routing and migration bookkeeping changes were checked by automated tests",
+    "A running older Muon worker requires restart",
+    "Task-linked model-call counts in this recorded run exclude uncached intent routing, which happens before a task ID exists; the harness now also records total model calls."
+  ],
+  "finalFocusedChecks": {
+    "passed": 61,
+    "failed": 0,
+    "scope": "graph/runtime, reasoning/model contracts, persistent problem solving and migration"
+  }
+}

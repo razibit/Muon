@@ -62,6 +62,10 @@ export function QuestionForm({question,onAnswer,onLater,floating=false,externalE
   try{
    if(structuredForm){void submit(structured);return;}
    if(isMultiple){let values=selected;if(other){if(otherSchemaForm){if(otherStructured===undefined)throw new Error('Enter your other answer.');values=[...values,otherStructured];}else{if(!raw.trim())throw new Error('Enter your other answer.');values=[...values,parseAnswer(customType,raw)];}}void submit(values);return;}
+   if(effectiveType==='string'&&!['file','folder'].includes(question.inputHint||'')){
+    if(!raw.trim())throw new Error('Enter a message.');if(busyRef.current)return;busyRef.current=true;setBusy(true);setError('');
+    void window.agent.call('submitTask',{text:raw}).catch(e=>showError(String(e?.message||e))).finally(()=>{busyRef.current=false;setBusy(false);});return;
+   }
    if(!raw.trim())throw new Error('Enter an answer.');void submit(parseAnswer(effectiveType,raw));
   }catch(e:any){showError(String(e?.message||e));}
  };

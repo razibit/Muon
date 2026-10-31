@@ -24,10 +24,28 @@ const run=(sql:string,...args:any[])=>db.prepare(sql).run(...args);
 let transactionDepth=0;
 function transaction(fn:()=>any){if(transactionDepth)return fn();db.exec('BEGIN IMMEDIATE');transactionDepth++;try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}finally{transactionDepth--;}}
 const event=(taskId:string|null,kind:string,value:any)=>run('INSERT INTO events(task_id,kind,created,content) VALUES(?,?,?,?)',taskId,kind,new Date().toISOString(),JSON.stringify(value));
+if(!get('SELECT version FROM schema_version WHERE version=2')){
+ // VACUUM INTO includes committed WAL data; copying only the main file does not.
+ if(get('SELECT COUNT(*) AS n FROM tasks').n>0){const backup=workerData.file+'.before-contract-v2.'+Date.now()+'.sqlite';db.prepare('VACUUM INTO ?').run(backup);}
+ transaction(()=>{
+  db.exec(`CREATE TABLE IF NOT EXISTS intent_routes(key TEXT PRIMARY KEY,content TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS recovery_experiences(id INTEGER PRIMARY KEY,task_id TEXT,goal_key TEXT,fingerprint TEXT,content TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS recovery_lookup ON recovery_experiences(goal_key,fingerprint);
+   CREATE TABLE IF NOT EXISTS task_reports(task_id TEXT,source TEXT,classification TEXT,PRIMARY KEY(task_id,source));
+   INSERT INTO schema_version VALUES(2);`);
+ });
+}
 const ops:Record<string,(a:any)=>any>={
  saveTask:a=>transaction(()=>{if(a.event?.kind==='action.dispatched'&&a.task.context?.memoryRevision!==undefined&&a.task.context.memoryRevision!==ops.memoryRevision({}))throw Object.assign(new Error('Memory changed before action dispatch; resolve inputs again.'),{notDispatched:true});if(a.memoryRecord)ops.remember(a.memoryRecord);run('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated=excluded.updated,content=excluded.content',a.task.id,a.task.status,a.task.updatedAt,JSON.stringify(a.task,(key,value)=>key==='imageDataUrl'?undefined:value));if(a.event)event(a.task.id,a.event.kind,a.event.data);return a.task;}),
  task:a=>{const r=get('SELECT content FROM tasks WHERE id=?',a.id);return r?JSON.parse(r.content):null;},
  tasks:()=>all('SELECT content FROM tasks ORDER BY updated DESC LIMIT 100').map(r=>JSON.parse(r.content)),
+ unfinished:()=>all("SELECT content FROM tasks WHERE status NOT IN ('completed','cancelled') ORDER BY updated DESC").map(r=>JSON.parse(r.content)),
+ intentRoute:a=>{const r=get('SELECT content FROM intent_routes WHERE key=?',a.key);return r?JSON.parse(r.content):null;},
+ saveIntentRoute:a=>{run('INSERT OR REPLACE INTO intent_routes VALUES(?,?)',a.key,JSON.stringify(a.intent));return true;},
+ recoveryExperience:a=>{run('INSERT INTO recovery_experiences(task_id,goal_key,fingerprint,content) VALUES(?,?,?,?)',a.taskId,a.goalKey,a.fingerprint,JSON.stringify(a.content));return true;},
+ recoveryExperiences:a=>all('SELECT content FROM recovery_experiences WHERE goal_key=? ORDER BY id DESC LIMIT 12',a.goalKey).map(r=>JSON.parse(r.content)),
+ taskReports:()=>all('SELECT * FROM task_reports'),
+ recordTaskReport:a=>transaction(()=>{if(!Array.isArray(a.taskIds)||typeof a.source!=='string'||a.classification!=='blocked-before-cancellation')throw new Error('Invalid task report');let recorded=0;for(const id of a.taskIds){if(get('SELECT status FROM tasks WHERE id=?',id)?.status!=='cancelled')continue;recorded+=Number(run('INSERT OR IGNORE INTO task_reports VALUES(?,?,?)',id,a.source,a.classification).changes);}return {recorded};}),
  event:a=>{event(a.taskId||null,a.kind,a.data);return true;},
  events:a=>all('SELECT * FROM events WHERE task_id=? ORDER BY seq DESC LIMIT 300',a.taskId).reverse().map(r=>({...r,content:JSON.parse(r.content)})),
  procedure:a=>{const r=get('SELECT content FROM procedures WHERE id=? AND version=?',a.id,a.version);return r?JSON.parse(r.content):null;},

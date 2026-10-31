@@ -68,7 +68,7 @@ node tests/brain-native.cjs --live
 
 The browser-extension test uses an isolated Chromium profile and local pages; it does not inspect the user's profiles or prove real-account behavior. The combined workflow checks cold graph expansion, reuse with changed inputs, a changed browser control, and reuse after repair against a local website and temporary PDFs. It uses a deterministic test planner. The live file check uses a real Meta-generated graph. Neither is evidence of a real Classroom account. Native drawing uses a controlled canvas; Paint was not found through Windows app discovery on this machine. Physical microphone quality, real Classroom and Paint/Canva/Filmora workflows remain unverified.
 
-See [IMPLEMENTATION.md](IMPLEMENTATION.md) for the architecture, measured scope and remaining limits. Old template-engine probes are retained only under `tests/legacy`; their historical benchmarks do not measure this runtime.
+See [PERSISTENT_SOLVING.md](PERSISTENT_SOLVING.md) for conversation routing, remembered resource choices, resumable investigation, task switching, migration behavior, and live acceptance results. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for the architecture, measured scope and remaining limits. Old template-engine probes are retained only under `tests/legacy`; their historical benchmarks do not measure this runtime.
 
 
 ### Text-to-speech providers

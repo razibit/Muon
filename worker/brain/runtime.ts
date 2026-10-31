@@ -2,9 +2,12 @@ import {randomUUID} from 'node:crypto';
 import {Store} from './store';
 import {Retriever} from './retrieval';
 import {Planner} from './model';
-import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,validateQuestionAnswer,testPredicate,graphSlice} from './graph';
+import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,validateQuestionAnswer,parseQuestionAnswer,testPredicate,graphSlice} from './graph';
+import {IntentEnvelope,CONTRACT_VERSION,goalKey,digest,permits,stableEvidence,failureFingerprint,strategyFingerprint} from './contracts';
+import {resolveResources} from './resources';
+import {verifyOutcome} from './verification';
 export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>;request?:string};
-export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;execute:(args:any,context:ToolContext)=>Promise<any>};
+export type ToolSpec={name:string;description:string;effect:'read'|'write';parameters:Record<string,string>;inputSchema?:any;outputSchema?:any;operations?:string[];observation?:string;dispatchStatus?:string[];execute:(args:any,context:ToolContext)=>Promise<any>};
 export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask(status?:string):Promise<void>;cancel():Promise<void>;close():Promise<void>;confirmBrowserProfile?(origin:string,profileId:string):Promise<any>;}
 const terminal=new Set(['completed','cancelled']);
 // Older workers journaled browser.connect before checking whether a paired
@@ -39,10 +42,58 @@ function templateBinding(text:string,records:{request:string;inputs:Record<strin
 }
 export class Runtime {
  private active:Task|null=null;private controller:AbortController|null=null;private running:Promise<void>|null=null;private reservation=false;private epoch=0;private creation:Promise<void>|null=null;
- constructor(readonly store:Store,private retriever:Retriever,private planner:Planner,private tools:ToolHost,private emit:(event:string,data:any)=>void){}
+ private routing:AbortController|null=null;
+ constructor(readonly store:Store,private retriever:Retriever,private planner:Planner,private tools:ToolHost,private emit:(event:string,data:any)=>void){
+  planner.setBudget?.(async id=>{const t=this.active;if(!t||id!==t.id||!t.recovery)return;this.tickRecovery();if(t.recovery.calls>=20||t.recovery.activeMs>=600000)throw Object.assign(new Error('Investigation budget reached; continue or provide help.'),{code:'RECOVERY_BUDGET'});t.recovery.calls++;await this.save('recovery.model-call',{calls:t.recovery.calls});});
+ }
+ private tickRecovery(){const r=this.active?.recovery;if(!r)return;const now=Date.now();if(r.startedAt)r.activeMs+=now-r.startedAt;r.startedAt=now;}
+ async message(text:string,context:Record<string,any>={},expectedQuestion?:{taskId:string;id:string}|null):Promise<{task?:Task;reply?:string}>{
+  if(this.routing)throw new Error('Still interpreting the previous message.');
+  const controller=new AbortController();this.routing=controller;const epoch=this.epoch,start=Date.now();let intent:IntentEnvelope;
+  const question=this.active?.status==='waiting'?this.active.question:null;
+  const checkAnswer=()=>{if(expectedQuestion!==undefined&&((expectedQuestion?.id||null)!==(question?.id||null)||(expectedQuestion?.taskId||null)!==(question?.taskId||null)))throw new Error('The question changed while you were speaking. Please answer the current question.');};
+  try{
+   if(!text.trim())throw new Error('Enter a message.');
+   const routeKey=digest({text:text.trim(),version:CONTRACT_VERSION});
+   const cached=!question&&!this.isRunning?await this.store.call<IntentEnvelope|null>('intentRoute',{key:routeKey}):null;
+   if(cached?.contextDependent===false)intent=cached;
+   else if(this.planner.route)intent=await this.planner.route(text,{question,active:this.active?{id:this.active.id,request:this.active.request,status:this.active.status,goal:this.active.intent?.goal}:null,recent:this.active?.result},this.tools.catalog(),controller.signal);
+   else if(question){checkAnswer();await this.answer(question.taskId,question.id,parseQuestionAnswer(question,text));return {task:this.active!};}
+   else return {task:await this.submit(text,context)};
+   controller.signal.throwIfAborted();if(epoch!==this.epoch)throw new Error('Message cancelled');
+   if(intent.kind==='conversation'){this.emit('reply',intent.reply);return {reply:intent.reply};}
+   if(intent.kind==='answer'){
+    checkAnswer();
+    if(!question){const reply='There is no active question. Please tell me the task you want to do.';this.emit('reply',reply);return {reply};}
+    await this.answer(question.taskId,question.id,parseQuestionAnswer(question,text));return {task:this.active!};
+   }
+   if(intent.kind==='control'){
+    const task=this.active;if(!task)throw new Error('No task selected');
+    if(intent.control==='resume')return {task:await this.resume(task.id)};
+    if(intent.control==='cancel')return {task:await this.cancel(task.id)||undefined};
+    return {task:await this.pause(task.id,intent.control==='defer'?'Saved for later.':'Paused by you.')};
+   }
+   if(intent.kind==='guidance'||intent.kind==='correction'&&this.active&&!terminal.has(this.active.status)){
+    const task=this.active;if(!task)throw new Error('No task to guide');
+    await this.pause(task.id,'Updating the task from your guidance.');
+    controller.signal.throwIfAborted();
+    task.context.guidance=[...(task.context.guidance||[]),text];task.context.originalMessage=text;
+    if(intent.kind==='correction'&&intent.goal){task.context.objectiveHistory=[...(task.context.objectiveHistory||[]),task.intent];task.intent=intent;task.request=intent.request;task.resources=[];task.outcomes=[];task.context.resources={};task.context.resourceSelections={};task.context.savedCorrections=[];}
+    if(task.recovery){task.recovery.calls=0;task.recovery.activeMs=0;task.recovery.startedAt=0;task.recovery.episode++;}
+    task.question=null;task.error='User supplied additional guidance';
+    this.launch(async signal=>{if(!await this.prepareResources(signal))return;if(await this.investigate(new Error(task.error!),undefined,undefined,signal))await this.execute(signal);});
+    return {task};
+   }
+   if(this.active&&!terminal.has(this.active.status))await this.pause(this.active.id,'Saved while another task runs.');
+   controller.signal.throwIfAborted();
+   if(intent.kind==='task'&&intent.contextDependent===false)await this.store.call('saveIntentRoute',{key:routeKey,intent});
+   controller.signal.throwIfAborted();
+   return {task:await this.submit(intent.request||text,{...context,__intent:intent,__originalMessage:text,__routingMs:Date.now()-start})};
+  }finally{if(this.routing===controller)this.routing=null;}
+ }
  async initialize(){
-  const tasks=await this.store.call<Task[]>('tasks');
-  for(const task of tasks)if(!terminal.has(task.status)){const cleared=knownPreDispatchBrowserFailure(task);if(cleared){task.context.browserDeferredConnection={nodeId:task.pendingAction!.nodeId};task.pendingAction=null;}task.status='paused';task.error=task.pendingAction?'Interrupted after action dispatch. Inspect the actual effect before continuing.':'Task interrupted. Resume to refresh the environment.';task.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task,event:{kind:'task.recovered',data:{pendingAction:task.pendingAction,clearedPreDispatchBrowserFailure:cleared}}});}
+  const tasks=await this.store.call<Task[]>('unfinished');
+  for(const task of tasks)if(!terminal.has(task.status)){const cleared=knownPreDispatchBrowserFailure(task);if(cleared){task.context.browserDeferredConnection={nodeId:task.pendingAction!.nodeId};task.pendingAction=null;}if(task.recovery)task.recovery.startedAt=0;task.status='paused';task.error=task.pendingAction?'Interrupted after action dispatch. Inspect the actual effect before continuing.':'Task interrupted. Resume to refresh the environment.';task.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task,event:{kind:'task.recovered',data:{pendingAction:task.pendingAction,clearedPreDispatchBrowserFailure:cleared}}});}
   this.active=tasks.find(task=>!terminal.has(task.status))||null;
  }
  async list(){return this.store.call<Task[]>('tasks');}
@@ -53,33 +104,126 @@ export class Runtime {
  private async save(kind='task.state',data:any={},memoryRecord?:any){if(!this.active)return;this.active.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task:this.active,event:{kind,data},memoryRecord});this.emit('task',this.active);this.emit('status',{taskId:this.active.id,text:this.active.status==='completed'?'Completed and verified':this.active.status});}
  private async timing(taskId:string,phase:string,start:number){await this.store.call('event',{taskId,kind:'planning.phase',data:{phase,latencyMs:Date.now()-start}});}
  private check(signal:AbortSignal){signal.throwIfAborted();if(!this.active)throw new Error('Task missing');}
- async submit(text:string,context:Record<string,any>={},fixture?:{procedure:Procedure;inputs:Record<string,any>}){
-  if(this.reservation||this.running||this.active&&!terminal.has(this.active.status))throw new Error('Finish or cancel the current task first.');
+ async submit(text:string,context:Record<string,any>={},fixture?:{procedure:Procedure;inputs:Record<string,any>}):Promise<Task>{
+  if(this.planner.route&&!fixture&&!context.__intent){const routed=await this.message(text,context);if(!routed.task)throw new Error('This message was handled as conversation, without creating a task.');return routed.task;}
+  if(this.reservation||this.running||this.active&&!terminal.has(this.active.status)&&this.active.status!=='paused')throw new Error('Pause the current task before starting another.');
   this.reservation=true;
   const epoch=this.epoch;let created!:()=>void;this.creation=new Promise<void>(resolve=>created=resolve);
   try{
    if(!text.trim())throw new Error('Describe a task.');
-   const unfinished=(await this.list()).find(t=>!terminal.has(t.status));if(epoch!==this.epoch)throw new Error('Task cancelled before execution');if(unfinished){this.active=unfinished;throw new Error('Finish or cancel the current task first.');}
-   const now=new Date().toISOString();const task:Task={id:randomUUID(),request:text.trim(),status:'planning',createdAt:now,updatedAt:now,frames:[],question:null,result:null,error:null,steps:0,repairs:0,pendingAction:null,planRevision:1,context:{...context,requestKey:requestKey(text,context)},timings:{}};
+   if(epoch!==this.epoch)throw new Error('Task cancelled before execution');
+   const {__intent:declaredIntent,__originalMessage:originalMessage,__routingMs:routingMs,...taskContext}=context;
+   const now=new Date().toISOString();const task:Task={id:randomUUID(),request:text.trim(),status:'planning',createdAt:now,updatedAt:now,frames:[],question:null,result:null,error:null,steps:0,repairs:0,pendingAction:null,planRevision:1,context:{...taskContext,originalMessage,requestKey:requestKey(text,taskContext)},timings:{routingMs:routingMs||0},intent:declaredIntent?structuredClone(declaredIntent):undefined,resources:[],outcomes:[]};
    this.active=task;await this.save('task.created');if(epoch!==this.epoch)throw new Error('Task cancelled before execution');this.launch(async signal=>{
-    const start=Date.now();let phase=Date.now();const binding=fixture?null:await this.store.call('binding',{request:task.context.requestKey});await this.timing(task.id,'binding',phase);let proposal=fixture;
-    if(binding){const p=await this.store.call<Procedure>('procedure',{id:binding.procedureId,version:binding.version});if(p?.status==='verified')proposal={procedure:p,inputs:binding.inputs};}
-    if(!proposal&&!fixture){phase=Date.now();const rows=await this.store.call<any[]>('verifiedBindings',{prefix:normalized(text).slice(0,5),context:JSON.stringify(stable(context))});proposal=templateBinding(text,rows)||undefined;await this.timing(task.id,'template',phase);}
-    const templateReused=!!proposal&&!binding&&!fixture;
+    const start=Date.now();let phase=Date.now();const binding=fixture?null:await this.store.call('binding',{request:task.context.requestKey});await this.timing(task.id,'binding',phase);let proposal=fixture,exactReused=false;
+    phase=Date.now();if(!await this.prepareResources(signal))return;await this.timing(task.id,'resources',phase);task.timings.lookupMs=Date.now()-start;
+    if(binding){const p=await this.store.call<Procedure>('procedure',{id:binding.procedureId,version:binding.version});if(p?.status==='verified'&&await this.compatible(p)){proposal={procedure:p,inputs:binding.inputs};exactReused=true;}}
+    if(!proposal&&!fixture){phase=Date.now();const rows=await this.store.call<any[]>('verifiedBindings',{prefix:normalized(text).slice(0,5),context:JSON.stringify(stable(taskContext))});proposal=templateBinding(text,rows)||undefined;await this.timing(task.id,'template',phase);}
+    if(proposal&&!fixture&&!await this.compatible(proposal.procedure))proposal=undefined;
+    const templateReused=!!proposal&&!exactReused&&!fixture;
     if(!proposal){phase=Date.now();const candidates=await this.retriever.search(text);await this.timing(task.id,'retrieval',phase);this.check(signal);task.context.planPreview=candidates.filter(p=>p.status==='verified').map(p=>p.title).slice(0,4);if(task.context.planPreview.length)await this.save('plan.preview');phase=Date.now();proposal=await this.planner.plan(task,candidates,this.tools.catalog(),signal);await this.timing(task.id,'modelAndValidation',phase);this.check(signal);await this.register(proposal.procedure,task.id);}
     else if(fixture)await this.register(fixture.procedure,task.id);
-    this.check(signal);validateBindings(proposal.procedure.inputs,proposal.inputs);task.context.initial={procedureId:proposal.procedure.id,version:proposal.procedure.version,inputs:proposal.inputs};task.frames=[this.frame(proposal.procedure,proposal.inputs)];task.context.completedGraphs=[];task.context.unverified=[];task.timings.planningMs=Date.now()-start;task.status='running';await this.save('plan.ready',{reused:!!binding||templateReused,reuseKind:templateReused?'template':binding?'exact':'none'});this.retriever.startIndexing?.(signal,task.id);await this.execute(signal);
+    this.check(signal);validateBindings(proposal.procedure.inputs,proposal.inputs);task.context.initial={procedureId:proposal.procedure.id,version:proposal.procedure.version,inputs:proposal.inputs};task.frames=[this.frame(proposal.procedure,proposal.inputs)];task.context.completedGraphs=[];task.context.unverified=[];task.timings.planningMs=Date.now()-start;task.status='running';await this.save('plan.ready',{reused:exactReused||templateReused,reuseKind:templateReused?'template':exactReused?'exact':'none'});this.retriever.startIndexing?.(signal,task.id);await this.execute(signal);
    });return task;
   }finally{this.reservation=false;created();this.creation=null;}
  }
  private frame(procedure:Procedure,inputs:any,nodeId=procedure.entry):Frame{return {id:randomUUID(),procedure,nodeId,inputs,locals:{},visits:{},evidence:{}};}
+ private async compatible(p:Procedure,seen=new Set<string>()):Promise<boolean>{
+  if(!this.active?.intent?.goal)return true;
+  const key=p.id+'@'+p.version;if(seen.has(key))return false;seen.add(key);
+  if(p.contract?.version!==CONTRACT_VERSION||p.contract.goalKey!==goalKey(this.active.intent.goal))return false;
+  if(p.contract.resourcesKey!==this.resourceKey()||p.contract.toolsKey!==digest(this.tools.catalog()))return false;
+  for(const node of p.nodes){
+   if((node.kind==='action'||node.kind==='observe')&&!permits(this.active.intent.goal.permittedTools,node.tool))return false;
+   if(node.kind==='call'){const child=await this.store.call<Procedure>('procedure',{id:node.procedureId,version:node.version});if(!child||!await this.compatible(child,new Set(seen)))return false;}
+  }return true;
+ }
+ private resourceKey(){return digest((this.active?.resources||[]).map(r=>({id:r.id,kind:r.kind,value:stableEvidence(r.value)})));}
+ private async prepareResources(signal:AbortSignal){
+  try{await resolveResources(this.active!,this.tools,this.store,signal);if(this.active!.context.preferenceNotice){this.emit('reply',this.active!.context.preferenceNotice);delete this.active!.context.preferenceNotice;}return true;}
+  catch(e:any){if(e.code!=='RESOURCE_REQUIRED')throw e;const t=this.active!;t.context.resourceQuestion=e.resource;
+   t.question={id:randomUUID(),taskId:t.id,nodeId:t.frames.at(-1)?.nodeId||'resources',question:e.message,outputType:e.choices.length?'object':'string',options:[],kind:'resource',purpose:'information',choices:e.choices,allowOther:!e.choices.length,...(e.resource.kind==='folder'&&!e.choices.length?{inputHint:'folder' as const}:{})};
+   t.status='waiting';await this.save('resource.choice',t.question);this.emit('question',t.question);this.emit('reply',t.question.question);return false;
+  }
+ }
+ private async requestHelp(message:string,purpose:'information'|'manual_action'|'demonstration'|'continue'='information',surface?:number){
+  const t=this.active!;
+  if(purpose==='demonstration'){
+   if(!surface||!Number.isSafeInteger(surface))purpose='manual_action';
+   else try{const observation=await this.tools.run('screen.capture',{handle:surface},this.context(this.controller?.signal||new AbortController().signal),true);if(t.recovery)t.recovery.before=observation;}catch{purpose='manual_action';}
+  }
+  if(t.recovery){this.tickRecovery();t.recovery.startedAt=0;t.recovery.awaiting=purpose;t.recovery.surface=surface;t.timings.recoveryMs=t.recovery.activeMs;}
+  t.question={id:randomUUID(),taskId:t.id,nodeId:t.frames.at(-1)?.nodeId||'planning',question:message,outputType:'string',options:[],kind:'recovery',purpose,allowOther:true,choices:purpose==='continue'?[{label:'Continue investigating',value:'continue'},{label:'Save for later',value:'defer'}]:purpose==='manual_action'||purpose==='demonstration'?[{label:'Done — inspect the result',value:'done'},{label:'Save for later',value:'defer'}]:undefined};
+  t.status='waiting';await this.save('recovery.help',t.question);this.emit('question',t.question);this.emit('reply',message);return false;
+ }
+ private async investigate(error:Error,frame:Frame|undefined,node:GraphNode|undefined,signal:AbortSignal):Promise<boolean>{
+  const t=this.active!;t.error=error.message;t.status='investigating';
+  t.recovery||={episode:1,calls:0,activeMs:0,startedAt:Date.now(),attempts:[]};this.tickRecovery();
+  const r=t.recovery,observations=t.frames.map(f=>Object.fromEntries(Object.entries(f.locals).filter(([k])=>['observe','ask'].includes(f.evidence?.[k]?.kind||''))));
+  const fingerprint=failureFingerprint(error.message,node,t.resources),evidenceHash=digest(stableEvidence(observations));
+  const repeats=r.attempts.filter(a=>a.fingerprint===fingerprint&&a.evidenceHash===evidenceHash);
+  r.needsDifferentStrategy=repeats.length>=1;r.failure=error.message;
+  const attempt={fingerprint,evidenceHash,strategy:r.strategy||node?.kind||'planning',error:error.message,at:new Date().toISOString(),progress:!repeats.length};r.attempts.push(attempt);r.attempts=r.attempts.slice(-40);
+  await this.store.call('recoveryExperience',{taskId:t.id,goalKey:t.intent?.goal?goalKey(t.intent.goal):t.request,fingerprint,content:attempt});await this.save('recovery.started',attempt);
+  if(t.pendingAction&&await this.reconcilePending(signal))return true;
+  if(r.calls>=20||r.activeMs>=600000)return this.requestHelp('I have saved the task and the evidence from this investigation. Continue investigating, give me new information, or save it for later.','continue');
+  try{
+   const history=await this.store.call('recoveryExperiences',{goalKey:t.intent?.goal?goalKey(t.intent.goal):t.request});
+   const decision=this.planner.recover?await this.planner.recover(t,{failedNode:node,frames:t.frames,history,events:await this.store.call('events',{taskId:t.id})},this.tools.catalog(),signal):{kind:'investigate' as const,strategy:'repair '+error.message,instruction:'Repair the failure using new evidence: '+error.message,question:'',purpose:'information' as const};
+   this.check(signal);
+   if(decision.kind==='help')return this.requestHelp(decision.question||`I need help with ${node?.label||t.request}. ${error.message}`,decision.purpose,decision.surface);
+   if(repeats.length>=2&&repeats.some(a=>a.strategy===decision.strategy))return this.requestHelp(`I have repeated the same unsuccessful approach to ${node?.label||t.request}. ${error.message}. Please provide a different fact, show the intended control, or describe a change I can inspect.`);
+   r.strategy=decision.strategy;
+   if(!this.planner.recover&&repeats.length>=2)return this.requestHelp(`I need new information to continue: ${error.message}`);
+   // A production recovery replaces the remaining continuation, including its dependencies.
+   if(this.planner.recover)await this.replanRemaining(decision.instruction,signal);
+   else if(frame&&node&&node.kind!=='verify'&&node.kind!=='return'&&!t.pendingAction){t.repairs++;await this.expand(frame,node,decision.instruction,signal);}
+   else return this.requestHelp(`I need help verifying the result: ${error.message}. Describe what you see or what changed.`,'information');
+   t.status='running';t.error=null;await this.save('recovery.plan',{strategy:r.strategy});return true;
+  }catch(e:any){if(signal.aborted)throw e;if(this.planner.recover&&!['RECOVERY_BUDGET','RECOVERY_REPEAT'].includes(e.code)&&r.calls<20&&r.activeMs<600000&&r.attempts.filter(a=>a.fingerprint===failureFingerprint(e.message,node,t.resources)).length<2)return this.investigate(e,frame,node,signal);return this.requestHelp(`I could not complete the next investigation: ${e.message}. You can provide guidance, continue investigating, or save this task for later.`,'continue');}
+ }
+ private async reconcilePending(signal:AbortSignal){
+  const t=this.active!,pending=t.pendingAction!,frame:Frame=t.context.pendingFrame||t.frames.find(f=>f.id===pending.frameId)||t.frames.at(-1),node=frame?.procedure.nodes.find(n=>n.id===pending.nodeId);if(!frame||!node||node.kind!=='action')return false;
+  let observed:any;let reconciledOutput:any;let contractApplied=false;
+  if(pending.reconciliation){const spec=this.tools.catalog().find(s=>s.name===pending.reconciliation!.tool);if(spec?.effect!=='read')throw new Error('Reconciliation must use an observation tool');const r=pending.reconciliation;observed=await this.tools.run(r.tool,r.args,this.context(signal),true);const scope={locals:{observation:observed}};const actual=readRef(scope,r.applied.ref);if(actual!==null&&typeof actual==='object')throw new Error('Reconciliation needs a specific scalar predicate');contractApplied=testPredicate(r.applied,scope);if(contractApplied)reconciledOutput=bind(r.output,scope);else if(r.notApplied&&testPredicate(r.notApplied,scope)){t.pendingAction=null;await this.save('action.not-applied',{nodeId:node.id});return true;}}
+  else if(pending.tool==='apps.launch')observed=await this.tools.run('apps.inspect',{target:pending.args.target},this.context(signal),true);
+  else if(pending.tool==='files.create')observed=await this.tools.run('files.inspect',{path:pending.args.path,readText:true},this.context(signal),true);
+  const applied=contractApplied||(pending.tool==='apps.launch'?observed?.matched===true:pending.tool==='files.create'&&observed?.exists&&observed?.text===String(pending.args.text||''));
+  if(pending.tool==='files.create'&&observed?.exists===false){t.pendingAction=null;await this.save('action.not-applied',{nodeId:node.id});return true;}
+  if(!applied)return false;
+  frame.locals[node.output]=reconciledOutput??{...observed,reconciled:true,verified:false};frame.evidence||={};frame.evidence[node.output]={nodeId:node.id,kind:'action'};frame.nodeId=node.next!;
+  const effect={id:randomUUID(),frameId:frame.id,nodeId:node.id,tool:node.tool,args:pending.args,step:t.steps};t.context.unverified=[...(t.context.unverified||[]),effect];t.context.completedEffects=[...(t.context.completedEffects||[]),effect];t.pendingAction=null;await this.save('action.reconciled',{nodeId:node.id,observation:observed});return true;
+ }
+ private async replanRemaining(instruction:string,signal:AbortSignal){
+  const t=this.active!;t.context.checkpoint=t.frames.map(f=>({procedure:f.procedure.title,node:f.nodeId,inputs:f.inputs,locals:f.locals,evidence:f.evidence}));
+  if(t.pendingAction&&!t.context.pendingFrame)t.context.pendingFrame=structuredClone(t.frames.find(f=>f.id===t.pendingAction!.frameId)||t.frames.at(-1));
+  const root=t.frames[0];const contract=root?`Return all original root output ports: ${JSON.stringify(root.procedure.outputs)}.`:'';
+  const candidates=await this.retriever.search(t.request);this.check(signal);
+  const proposal=await this.planner.plan(t,candidates,this.tools.catalog(),signal,`${instruction} Rebuild ONLY the remaining continuation from context.checkpoint and completedEffects. ${contract} Keep all original required outcomes. Never repeat completed effects. Any corrected path or identity must flow into ALL remaining dependents. Pending actions may only be inspected; do not dispatch another write while pendingAction is unresolved.`);this.check(signal);
+  validateBindings(proposal.procedure.inputs,proposal.inputs);
+  const strategy=strategyFingerprint(proposal.procedure.nodes);
+  if(t.recovery?.needsDifferentStrategy&&t.context.recoveryStrategies?.includes(strategy))throw Object.assign(new Error('The proposed investigation repeats the same operations without new evidence'),{code:'RECOVERY_REPEAT'});
+  t.context.recoveryStrategies=[...(t.context.recoveryStrategies||[]),strategy].slice(-30);
+  if(root&&root.procedure.outputs.some(p=>!proposal.procedure.outputs.some(q=>q.name===p.name&&q.type===p.type)))throw new Error('Recovery must preserve required result bindings');
+  await this.register(proposal.procedure,t.id);
+  if(root){
+   const returnId='recoveryDone'+t.planRevision;const call:any={id:root.nodeId,label:'Investigate and complete remaining work',kind:'call',procedureId:proposal.procedure.id,version:proposal.procedure.version,args:proposal.inputs,output:'recoveryResult',next:returnId,maxVisits:1};
+   const finish:any={id:returnId,label:'Return verified remaining work',kind:'return',values:Object.fromEntries(root.procedure.outputs.map(p=>[p.name,{$ref:'locals.recoveryResult.'+p.name}])),summary:'Required outcomes verified.',maxVisits:1};
+   const revised=validateGraph({...root.procedure,version:await this.store.call<number>('latestVersion',{id:root.procedure.id})+1,status:'candidate',origin:'repaired',nodes:[...root.procedure.nodes.map(n=>n.id===root.nodeId?call:n),finish]});
+   await this.register(revised,t.id);root.procedure=revised;root.visits[root.nodeId]=0;t.frames=[root];
+   // Outstanding effects remain associated with their original frame and must still be proved.
+   for(const e of t.context.unverified||[])e.frameId=root.id;
+  }else t.frames=[this.frame(proposal.procedure,proposal.inputs)];
+  t.planRevision++;t.repairs++;t.context.initial=null; // Continuations depend on checkpoints; do not cache as whole-task entrypoints.
+ }
  private launch(work:(signal:AbortSignal)=>Promise<void>){
   const controller=new AbortController();this.controller=controller;
   this.running=(async()=>{try{await this.tools.startTask(this.active!.id,()=>{if(!controller.signal.aborted)void this.pause(this.active!.id,'Paused after physical input.').catch(()=>{});},(prefix,path)=>this.invalidate(prefix,path));await work(controller.signal);}
-   catch(e:any){if(!controller.signal.aborted&&this.active){this.active.status='blocked';this.active.error=String(e.message||e);await this.save('task.blocked',{error:this.active.error});this.emit('reply',this.active.error);}}
-   finally{this.retriever.stopIndexing?.();await this.tools.endTask(this.active?.status).catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
+   catch(e:any){if(!controller.signal.aborted&&this.active){try{if(await this.investigate(e,undefined,undefined,controller.signal))await this.execute(controller.signal);}catch(failure:any){if(!controller.signal.aborted)await this.requestHelp(`The task is saved. I need help resolving: ${failure.message}`,'continue');}}}
+   finally{if(this.active?.recovery){this.tickRecovery();this.active.recovery.startedAt=0;await this.save('recovery.checkpoint');}this.retriever.stopIndexing?.();await this.tools.endTask(this.active?.status).catch(()=>{});if(this.controller===controller)this.controller=null;this.running=null;}})();
  }
  private async register(p:Procedure,taskId:string){
+  if(this.active?.intent?.goal)p.contract={version:CONTRACT_VERSION,goalKey:goalKey(this.active.intent.goal),permittedTools:this.active.intent.goal.permittedTools,resourcesKey:this.resourceKey(),toolsKey:digest(this.tools.catalog())};
   const phase=Date.now();
   const calls=p.nodes.filter(n=>n.kind==='call');const callees=await Promise.all(calls.map(n=>this.store.call<Procedure>('procedure',{id:n.procedureId,version:n.version})));validateGraph(p,(id,version)=>callees.find(x=>x?.id===id&&x.version===version));await this.store.call('saveProcedure',{procedure:p,taskId});
   // Legacy fixture retrievers index inline; production records a durable pending index.
@@ -93,6 +237,7 @@ export class Runtime {
   return Object.entries(value).flatMap(([k,v])=>((k==='$ref'||k==='ref')&&typeof v==='string'&&v.startsWith('locals.'))?[v.split('.')[1]]:this.references(v));
  }
  private observedStep(frame:Frame,value:any){const steps=this.references(value).map(key=>frame.evidence?.[key]?.baseline?undefined:frame.evidence?.[key]?.observedStep).filter((x):x is number=>x!==undefined);return steps.length?Math.min(...steps):undefined;}
+ private reasoningContext(frame:Frame,value:any){return {data:bind(value,this.scope(frame)),observations:Object.fromEntries(Object.entries(frame.locals).filter(([key])=>{const e=frame.evidence?.[key];return e?.kind==='observe'&&!e.stale&&!e.baseline;})),goal:this.active!.intent?.goal,resources:this.active!.resources};}
  private historical(frame:Frame,value:any,seen=new Set<string>()){
   for(const key of this.references(value)){if(seen.has(key))continue;seen.add(key);const e=frame.evidence?.[key];if(!e)continue;e.baseline=true;const source=frame.procedure.nodes.find(n=>n.id===e.nodeId);if(source?.kind==='reason')this.historical(frame,source.context,seen);}
  }
@@ -121,18 +266,27 @@ export class Runtime {
    await this.refresh(frame,source,signal,seen,preserveBaselines);this.check(signal);
    for(const requirement of source.memoryRequirements||[]){const r=await this.store.call('memoryResolve',{...requirement,taskId:this.active!.id});if(r.status!=='resolved'||!accepts(requirement.outputType,r.value))throw Object.assign(new Error('A memory dependency changed; resolve '+requirement.predicate+' before continuing.'),{notDispatched:true});this.active!.context.memoryValues[requirement.name]=r.value;}
    if(source.kind==='observe')frame.locals[key]=await this.tools.run(source.tool,bind(source.args,this.scope(frame)),this.context(signal),true);
-   else if(source.kind==='reason'){const result=await this.planner.reason(source.instruction,bind(source.context,this.scope(frame)),signal,this.active!.id);if(!accepts(source.outputType,result))throw new Error('Refreshed reasoning result has the wrong type');frame.locals[key]=result;}
+   else if(source.kind==='reason'){const result=await this.planner.reason(source.instruction,this.reasoningContext(frame,source.context),signal,this.active!.id,source.outputSchema||(source.outputType==='any'?{}:{type:source.outputType}));if(!accepts(source.outputType,result))throw new Error('Refreshed reasoning result has the wrong type');frame.locals[key]=result;}
    this.check(signal);evidence.observedStep=source.kind==='observe'?this.active!.steps:this.observedStep(frame,source);evidence.stale=false;evidence.baseline=false;seen.delete(key);await this.save('observation.refreshed',{nodeId:source.id,output:key});
   }
  }
  private async execute(signal:AbortSignal){
-  const task=this.active!;
+  const task=this.active!,started=Date.now(),recoveryAtStart=task.recovery?.activeMs||0;
+  try{
+  if(this.planner.route&&!task.intent&&task.frames[0]?.procedure.origin!=='fixture'){
+   const intent=await this.planner.route(task.request,{savedTask:true},this.tools.catalog(),signal);this.check(signal);
+   if(!intent.goal){await this.requestHelp('This older task has no executable objective. Please state the task you want to perform; the saved history is retained.');return;}
+   task.intent=intent;task.resources=[];task.outcomes=[];if(!await this.prepareResources(signal))return;
+   await this.replanRemaining('Validate this older saved task against current contracts. Preserve completed work and reconcile uncertain effects. Do not reuse unvalidated old procedures.',signal);
+  }
   while(task.frames.length){
-   this.check(signal);if(++task.steps>500)throw new Error('Task reached its 500-node execution limit.');
+   this.check(signal);if(++task.steps>(task.context.executionLimit||500)){await this.requestHelp('The task reached its execution limit. Its completed work is saved. Continue investigating or save it for later.','continue');return;}
    const frame=task.frames[task.frames.length-1],node=frame.procedure.nodes.find(n=>n.id===frame.nodeId);if(!node)throw new Error('Current node is missing');
-   const count=(frame.visits[node.id]||0)+1;if(count>node.maxVisits)throw new Error(`Visit limit reached: ${node.label}`);frame.visits[node.id]=count;
+   const count=(frame.visits[node.id]||0)+1;frame.visits[node.id]=count;
    await this.save('node.started',{nodeId:node.id,kind:node.kind,label:node.label});
    try{
+    if(count>node.maxVisits)throw new Error(`Visit limit reached: ${node.label}`);
+    if(task.recovery){this.tickRecovery();if(task.recovery.activeMs>=600000){await this.requestHelp('The investigation time limit was reached. Continue with the saved evidence or provide help.','continue');return;}}
     const memoryRevision=await this.store.call<number>('memoryRevision');
     if(task.context.memoryRevision!==undefined&&task.context.memoryRevision!==memoryRevision){this.invalidate();for(const f of task.frames)for(const e of Object.values(f.evidence||{}))if(!e.baseline&&['reason','call'].includes(e.kind))e.stale=true;}
     task.context.memoryRevision=memoryRevision;
@@ -157,8 +311,9 @@ export class Runtime {
      const p=await this.store.call<Procedure>('procedure',{id:node.procedureId,version:node.version});if(!p)throw new Error('Pinned procedure is unavailable');if(task.frames.length>=16||task.frames.some(f=>f.procedure.id===p.id))throw new Error('Recursive/deep procedure call blocked');const inputs=bind(node.args,scope);validateBindings(p.inputs,inputs);const child=this.frame(p,inputs,node.entry||p.entry);child.callerOutput=node.output;child.callerNext=node.next;child.callerResultPath=node.resultPath;task.frames.push(child);
     }
     else if(node.kind==='learn'){await this.expand(frame,node,node.instruction,signal);}
-    else if(node.kind==='reason'){const value=await this.planner.reason(node.instruction,{data:bind(node.context,scope),memory:await this.store.call('memoryFind',{query:task.request+' '+node.instruction,taskId:task.id,limit:40})},signal,task.id);this.check(signal);if(!accepts(node.outputType,value))throw new Error('Reasoning result has the wrong type');frame.locals[node.output]=value;frame.evidence[node.output]={nodeId:node.id,kind:'reason',observedStep:this.observedStep(frame,node.context)};frame.nodeId=node.next!;}
+    else if(node.kind==='reason'){const value=await this.planner.reason(node.instruction,{...this.reasoningContext(frame,node.context),memory:await this.store.call('memoryFind',{query:task.request+' '+node.instruction,taskId:task.id,limit:40})},signal,task.id,node.outputSchema||(node.outputType==='any'?{}:{type:node.outputType}));this.check(signal);if(!accepts(node.outputType,value))throw new Error('Reasoning result has the wrong type');frame.locals[node.output]=value;frame.evidence[node.output]={nodeId:node.id,kind:'reason',observedStep:this.observedStep(frame,node.context)};frame.nodeId=node.next!;}
     else if(node.kind==='verify'){
+     if(task.intent?.goal){const evidence=verifyOutcome(task,frame,node,scope);if(node.outcomeId)task.outcomes=[...(task.outcomes||[]).filter(e=>e.outcomeId!==evidence.outcomeId),evidence];else task.context.effectEvidence=[...(task.context.effectEvidence||[]),evidence];task.context.unverified=(task.context.unverified||[]).filter((e:any)=>!evidence.effectIds.includes(e.id));frame.nodeId=node.next!;}else{
      if(!node.condition.ref.startsWith('locals.'))throw new Error('Verify must use an observed result');
      const observed=this.observedStep(frame,{$ref:node.condition.ref}),outstanding=task.context.unverified||[];
      if(outstanding.length&&(observed===undefined||outstanding.some((effect:any)=>typeof effect==='string'||effect.step>observed)))throw new Error('Verification needs an independent observation taken after the dispatched effects');
@@ -166,29 +321,36 @@ export class Runtime {
      if(outstanding.some((effect:any)=>typeof effect==='object'&&effect.tool?.startsWith('browser.'))&&proof?.kind!=='observe')throw new Error('Verify browser effects directly against a fresh page or tab observation, not a model interpretation.');
      const source=frame.procedure.nodes.find(n=>n.id===proof?.nodeId);
      if(outstanding.some((effect:any)=>typeof effect==='object'&&['browser.act','browser.run'].includes(effect.tool))&&(source?.kind!=='observe'||source.tool!=='browser.observe'))throw new Error('Verify page actions against the current page, not just its tab.');
-     if(!testPredicate(node.condition,scope))throw new Error(node.message||'Expected effect was not verified');task.context.unverified=[];frame.nodeId=node.next!;
+     if(!testPredicate(node.condition,scope))throw new Error(node.message||'Expected effect was not verified');task.context.unverified=[];frame.nodeId=node.next!;}
     }
     else if(node.kind==='return'){
      const values=bind(node.values,scope);validateBindings(frame.procedure.outputs,values);
      if(task.context.unverified?.some((effect:any)=>typeof effect==='string'||effect.frameId===frame.id||task.frames.length===1))throw new Error('Dispatched effects need an independent observation and verification before completion');
-     task.context.completedGraphs=[...(task.context.completedGraphs||[]),frame].slice(-16);
-     await this.store.call('promote',{id:frame.procedure.id,version:frame.procedure.version,taskId:task.id});task.frames.pop();
+     if(task.frames.length===1){if(task.pendingAction)throw new Error('An uncertain action remains unresolved');for(const outcome of task.intent?.goal?.outcomes||[])if(!task.outcomes?.some(e=>e.outcomeId===outcome.id))throw new Error('Required outcome has not been verified: '+outcome.description);}
+     task.context.completedGraphs=[...(task.context.completedGraphs||[]),frame].slice(-80);task.frames.pop();
      if(task.frames.length){const parent=task.frames[task.frames.length-1];parent.evidence||={};parent.evidence[frame.callerOutput!]={nodeId:parent.nodeId,kind:'call',observedStep:this.observedStep(frame,node.values)};parent.locals[frame.callerOutput!]=frame.callerResultPath?readRef(values,frame.callerResultPath):values;parent.nodeId=frame.callerNext!;}
-     else{task.result={values,summary:node.summary};task.status='completed';task.question=null;task.pendingAction=null;task.error=null;const initial=task.context.initial;if(initial)await this.store.call('saveBinding',{request:task.context.requestKey||requestKey(task.request,{}),...initial});await this.save('task.completed',task.result);this.emit('question',null);this.emit('reply',node.summary||'Completed and verified.');return;}
+     else{for(const completed of task.context.completedGraphs)await this.store.call('promote',{id:completed.procedure.id,version:completed.procedure.version,taskId:task.id});const summary=task.intent?.goal?'Verified: '+task.outcomes!.map(e=>e.description).join('; '):node.summary;task.result={values,summary};task.status='completed';task.question=null;task.pendingAction=null;task.error=null;const initial=task.context.initial;if(initial)await this.store.call('saveBinding',{request:task.context.requestKey||requestKey(task.request,{}),...initial});if(task.recovery)await this.save('recovery.succeeded',{assisted:!!task.context.humanAssistance?.length,attempts:task.recovery.attempts.length});await this.save('task.completed',task.result);this.emit('question',null);this.emit('reply',task.result.summary||'Completed and verified.');return;}
     }
     else{
      if(node.kind==='action')for(const condition of node.preconditions)if(!testPredicate(condition,scope))throw new Error('Action prerequisite is stale or missing');
      const args=bind(node.args,scope);
-     if(node.kind==='action'){this.historical(frame,node.args);task.pendingAction={nodeId:node.id,tool:node.tool,args,at:new Date().toISOString()};await this.save('action.dispatched',task.pendingAction);}
+     const spec=this.tools.catalog().find(s=>s.name===node.tool);
+     if(task.intent?.goal&&!permits(task.intent.goal.permittedTools,node.tool)&&!(task.recovery&&spec?.effect==='read'))throw Object.assign(new Error('Operation exceeds the requested scope: '+node.tool),{notDispatched:true});
+     if(node.kind==='action'){
+      if(task.pendingAction)throw new Error('Inspect the uncertain action before dispatching another effect');
+      if(task.recovery&&(task.context.completedEffects||[]).some((e:any)=>e.tool===node.tool&&digest(e.args)===digest(args)))throw Object.assign(new Error('This effect already completed; reuse its result and inspect its outcome'),{notDispatched:true});
+      if(node.tool==='apps.launch'&&task.resources?.some(r=>r.kind==='application')&&!task.resources.some(r=>r.kind==='application'&&r.value.target===args.target))throw Object.assign(new Error('Launch target does not match the selected application identity'),{notDispatched:true});
+     }
+     if(node.kind==='action'){this.historical(frame,node.args);delete task.context.pendingFrame;task.pendingAction={nodeId:node.id,frameId:frame.id,tool:node.tool,args,at:new Date().toISOString(),...(node.reconciliation?{reconciliation:{...node.reconciliation,args:bind(node.reconciliation.args,scope)}}:{})};await this.save('action.dispatched',task.pendingAction);}
      const value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:scope,userAnswers:task.context.userAnswers||{},request:task.request},node.kind==='observe');this.check(signal);
-     frame.locals[node.output]=value;task.pendingAction=null;frame.nodeId=node.next!;
+     frame.locals[node.output]=value;if(node.kind==='action')task.pendingAction=null;frame.nodeId=node.next!;
      frame.evidence[node.output]={nodeId:node.id,kind:node.kind,...(node.kind==='observe'?{observedStep:task.steps}:{})};
-     if(node.kind==='action'&&value?.verified!==true)task.context.unverified=[...(task.context.unverified||[]),{nodeId:node.id,frameId:frame.id,step:task.steps,tool:node.tool}];
+     if(node.kind==='action'){const effect={id:randomUUID(),nodeId:node.id,frameId:frame.id,step:task.steps,tool:node.tool,args};task.context.completedEffects=[...(task.context.completedEffects||[]),effect];if(value?.verified!==true)task.context.unverified=[...(task.context.unverified||[]),effect];}
     }
     await this.save('node.completed',{nodeId:node.id});
    }catch(e:any){
     if(signal.aborted)throw e;
-    task.error=String(e.message||e);if(e.notDispatched)task.pendingAction=null;
+    task.error=String(e.message||e);if(e.notDispatched&&node.kind==='action'&&task.pendingAction?.nodeId===node.id)task.pendingAction=null;
     if(e.code==='BROWSER_DEBUG_SETUP'&&e.notDispatched){
      task.context.browserDebugQuestion={profileId:e.profileId,nodeId:node.id};task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:e.message,outputType:'string',options:[],choices:[{label:'Continue',value:'continue'},{label:'Use visible controls',value:'desktop'}],allowOther:false,selection:'single',kind:'browser-debug'};
      task.status='waiting';task.error=null;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',task.question.question);return;
@@ -201,18 +363,13 @@ export class Runtime {
      task.context.browserChoice={origin:e.origin,nodeId:node.id,remember:e.remember!==false};task.question={id:randomUUID(),taskId:task.id,nodeId:node.id,question:e.remember===false?e.message:`${e.message} I will remember your choice for this site.`,outputType:'string',options:[],choices:e.choices,allowOther:false,selection:'single',kind:'browser-profile'};task.status='waiting';task.error=null;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('question.opened',task.question);this.emit('question',task.question);this.emit('reply',task.question.question);return;
     }
     if(e.code==='BROWSER_PROFILE_SETUP'&&e.notDispatched){
-     task.context.browserSetupChoice={origin:e.origin,channel:e.channel,profile:e.profile};task.status='blocked';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('browser.setup.required',{nodeId:node.id,origin:e.origin,channel:e.channel});this.emit('reply',task.error);return;
+     task.context.browserSetupChoice={origin:e.origin,channel:e.channel,profile:e.profile};task.status='waiting';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('browser.setup.required',{nodeId:node.id,origin:e.origin,channel:e.channel});await this.requestHelp(task.error,'manual_action');return;
     }
-    if(e.code==='BROWSER_PROFILE_OFFLINE'&&e.notDispatched){task.status='blocked';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('browser.profile.offline',{nodeId:node.id,error:task.error});this.emit('reply',task.error);return;}
-    // An uncertain write must be inspected before planning a replacement; never blindly repeat it.
-    if(task.pendingAction){task.status='blocked';await this.save('action.uncertain',task.pendingAction);this.emit('reply',`${task.error}. The action may have occurred. Resume to inspect and repair.`);return;}
-    // Replacing a failed predicate with a generated subprocedure can silently
-    // discard the original condition. Keep it in place for an explicit resume
-    // after the user or environment has resolved the failed verification.
-    if(node.kind==='verify'){task.status='blocked';await this.save('verification.failed',{nodeId:node.id,error:task.error});this.emit('reply',`Could not verify the requested result: ${task.error}`);return;}
-    if(task.repairs>=3)throw e;task.repairs++;await this.expand(frame,node,`Repair this failed node: ${task.error}. Preserve its required output and continuation.`,signal);await this.save('plan.repaired',{nodeId:node.id});
+    if(e.code==='BROWSER_PROFILE_OFFLINE'&&e.notDispatched){task.status='waiting';frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);await this.save('browser.profile.offline',{nodeId:node.id,error:task.error});await this.requestHelp(task.error,'manual_action');return;}
+    if(!await this.investigate(e,frame,node,signal))return;
    }
   }
+  }finally{if(task.recovery?.startedAt)this.tickRecovery();task.timings.executionMs=(task.timings.executionMs||0)+Math.max(0,Date.now()-started-((task.recovery?.activeMs||0)-recoveryAtStart));task.timings.recoveryMs=task.recovery?.activeMs||0;await this.save('timing.execution',{executionMs:task.timings.executionMs,recoveryMs:task.timings.recoveryMs});}
  }
  private async expand(frame:Frame,node:GraphNode,instruction:string,signal:AbortSignal){
   if(node.kind==='return')throw new Error('Cannot complete: return bindings or effect verification are incomplete');
@@ -242,6 +399,31 @@ export class Runtime {
   try{
   if(this.running)await this.running;if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');const t=this.active;if(!t||t.id!==taskId||t.status!=='waiting'||t.question?.id!==questionId)throw new Error('That question is no longer active');
   validateQuestionAnswer(t.question,value);
+  if(t.question.kind==='resource'||t.question.kind==='recovery'){
+   const question=t.question;t.question=null;this.emit('question',null);
+   if(value==='defer'){t.status='paused';await this.save('task.deferred');return t;}
+   if(question.kind==='resource'){
+    const resource=t.context.resourceQuestion;if(!resource)throw new Error('Resource question is no longer active');
+    if(typeof value==='string'&&resource.kind==='folder'){t.context.resourceSelections={...t.context.resourceSelections,[resource.id]:{path:value,manual:true}};}
+    else t.context.resourceSelections={...t.context.resourceSelections,[resource.id]:{...value,remember:true}};
+    delete t.context.resourceQuestion;
+   }else{
+    t.context.humanAssistance=[...(t.context.humanAssistance||[]),{question:question.question,purpose:question.purpose,value}];
+    if(t.recovery){t.recovery.calls=0;t.recovery.activeMs=0;t.recovery.startedAt=Date.now();t.recovery.episode++;delete t.recovery.awaiting;}
+    t.context.executionLimit=Math.max(t.context.executionLimit||500,t.steps+500);for(const frame of t.frames)frame.visits[frame.nodeId]=0;
+   }
+   t.status='investigating';this.invalidate();await this.save('assistance.received',{questionId,purpose:question.purpose});
+   this.launch(async signal=>{
+    if(!await this.prepareResources(signal))return;
+    if(question.kind==='recovery'){
+     if(question.purpose==='demonstration'&&t.recovery?.surface){const observation=await this.tools.run('screen.capture',{handle:t.recovery.surface},this.context(signal),true);t.context.demonstration={surface:t.recovery.surface,observation};}
+     if(question.purpose==='manual_action'){const frame=t.frames.at(-1),node=frame?.procedure.nodes.find(n=>n.id===frame.nodeId);if(frame&&node)await this.refresh(frame,node.kind==='verify'?{$ref:node.condition.ref}:node,signal);}
+     if(t.pendingAction&&!await this.reconcilePending(signal)){await this.requestHelp('The action is still uncertain after inspection. Please describe its actual result and the affected resource.');return;}
+     if(this.planner.recover&&!await this.investigate(new Error('Continue using the human assistance and fresh observations'),t.frames.at(-1),undefined,signal))return;
+    }else if(t.frames.length){await this.replanRemaining('The resource choice has been resolved. Replace dependent paths and identities in the remaining steps; retain completed effects.',signal);}else if(!t.frames.length){const proposal=await this.planner.plan(t,await this.retriever.search(t.request),this.tools.catalog(),signal);this.check(signal);await this.register(proposal.procedure,t.id);validateBindings(proposal.procedure.inputs,proposal.inputs);t.frames=[this.frame(proposal.procedure,proposal.inputs)];t.context.initial={procedureId:proposal.procedure.id,version:proposal.procedure.version,inputs:proposal.inputs};}
+    t.status='running';await this.execute(signal);
+   });return t;
+  }
   const f=t.frames[t.frames.length-1],n=f.procedure.nodes.find(x=>x.id===f.nodeId);
   if(t.question.kind==='browser-debug'){
    const choice=t.context.browserDebugQuestion;if(!choice||choice.nodeId!==f.nodeId||!['continue','desktop'].includes(value))throw new Error('That browser choice is no longer active.');
@@ -259,7 +441,7 @@ export class Runtime {
    const choice=t.context.browserChoice;if(!choice||choice.nodeId!==f.nodeId||typeof value!=='string')throw new Error('That browser choice is no longer active.');
    if(value.startsWith('setup:')){
     const match=value.match(/^setup:(chrome|msedge):(.+)$/);if(!match)throw new Error('That browser profile choice is invalid.');const profile=decodeURIComponent(match[2]);
-    t.context.browserSetupChoice={origin:choice.origin,channel:match[1],profile};delete t.context.browserChoice;delete t.context.browserSelection;t.question=null;t.status='blocked';t.error='Pair the Muon extension in the chosen profile and identify it in Diagnostics, then resume this task.';await this.save('browser.setup.required',{nodeId:n?.id,origin:choice.origin,channel:match[1]});this.emit('question',null);this.emit('reply',t.error);return t;
+    t.context.browserSetupChoice={origin:choice.origin,channel:match[1],profile};delete t.context.browserChoice;delete t.context.browserSelection;t.question=null;t.status='blocked';t.error='Pair the Muon extension in the chosen profile and identify it in Diagnostics, then resume this task.';await this.save('browser.setup.required',{nodeId:n?.id,origin:choice.origin,channel:match[1]});await this.requestHelp(t.error,'manual_action');return t;
    }
    if(choice.remember!==false){if(!this.tools.confirmBrowserProfile)throw new Error('Browser profile selection is unavailable.');await this.tools.confirmBrowserProfile(choice.origin,value);}if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');t.context.browserSelection={origin:choice.origin,profileId:value};delete t.context.browserSetupChoice;delete t.context.browserChoice;t.question=null;t.status='running';this.invalidate();await this.save('question.answered',{nodeId:n?.id,kind:'browser-profile'});this.emit('question',null);this.launch(signal=>this.execute(signal));return t;
   }
@@ -273,13 +455,16 @@ export class Runtime {
   const epoch=++this.epoch;this.controller?.abort();await this.creation;await Promise.allSettled([this.tools.cancel(),this.retriever.close()]);if(this.running)await this.running;if(epoch!==this.epoch||terminal.has(this.active.status))return this.active;this.active.status='paused';this.active.error=reason;await this.save('task.paused');this.emit('question',null);return this.active;
  }
  async resume(id:string){
+  if(this.active&&this.active.id!==id&&!terminal.has(this.active.status))await this.pause(this.active.id,'Saved while another task resumes.');
   if(this.reservation)throw new Error('A task transition is still in progress');this.reservation=true;const epoch=this.epoch;let finish!:()=>void;this.creation=new Promise<void>(resolve=>finish=resolve);
   try{
-  if(this.running)throw new Error('A task is still running');if(this.active&&this.active.id!==id&&!terminal.has(this.active.status))throw new Error('Finish or cancel the current task first');
+  if(this.running)throw new Error('Pause the executing task before resuming another');if(this.active&&this.active.id!==id&&!terminal.has(this.active.status)&&this.active.status!=='paused')throw new Error('Pause the selected task before resuming another');
   const t=await this.get(id);if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');if(!t||!['paused','blocked','waiting'].includes(t.status))throw new Error('Task cannot be resumed');this.active=t;
   this.invalidate();if(knownPreDispatchBrowserFailure(t)){t.context.browserDeferredConnection={nodeId:t.pendingAction!.nodeId};t.pendingAction=null;}t.error=null;if(t.question){t.status='waiting';await this.save();this.emit('question',t.question);return t;}
   t.status='running';await this.save('task.resumed');if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.launch(async signal=>{
-   if(t.pendingAction){const pending=t.pendingAction;const observation=await this.tools.run('environment.observe',{}, {taskId:id,signal,source:'agent',facts:{},userAnswers:{}},true);t.context.recovery={pending,observation};const f=t.frames.at(-1)!;if(!f)throw new Error('Interrupted task has no execution frame');const n=f.procedure.nodes.find(x=>x.id===f.nodeId)!;await this.expand(f,n,'Inspect and reconcile the interrupted action using current state. Do not repeat an effect that already occurred. Ask the user if the outcome cannot be determined. Restore the original output binding shape.',signal);t.pendingAction=null;}
+   const previousResources=this.resourceKey();if(!await this.prepareResources(signal))return;
+   if(!t.pendingAction&&t.frames.length&&previousResources!==this.resourceKey())await this.replanRemaining('An observed resource binding changed. Rebuild all dependent remaining paths and identities without replaying completed work.',signal);
+   if(t.pendingAction&&!await this.reconcilePending(signal)){await this.requestHelp('An interrupted action has an uncertain result. Inspect the affected resource and tell me what changed before I continue.','manual_action');return;}
    if(t.context.browserDeferredConnection){
     const f=t.frames.at(-1),node=f?.procedure.nodes.find(x=>x.id===f.nodeId),deferred=t.context.browserDeferredConnection;
     if(!f||!node||node.id!==deferred.nodeId||node.kind!=='action'||node.tool!=='browser.connect')throw new Error('The interrupted browser connection changed; inspect the task before continuing.');
@@ -292,7 +477,7 @@ export class Runtime {
   });return t;
   }finally{this.reservation=false;finish();this.creation=null;}
  }
- async cancel(id?:string){if(id&&this.active?.id!==id){const old=await this.get(id);if(!old||terminal.has(old.status))throw new Error('No task to cancel');old.status='cancelled';old.question=null;old.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task:old});return old;}this.epoch++;this.controller?.abort();await this.creation;await Promise.allSettled([this.tools.cancel(),this.retriever.close()]);if(this.running)await this.running;if(this.active&&!terminal.has(this.active.status)){this.active.status='cancelled';this.active.question=null;await this.save('task.cancelled');}this.emit('question',null);return this.active;}
+ async cancel(id?:string){if(id&&this.active?.id!==id){const old=await this.get(id);if(!old||terminal.has(old.status))throw new Error('No task to cancel');old.status='cancelled';old.question=null;old.updatedAt=new Date().toISOString();await this.store.call('saveTask',{task:old});return old;}this.epoch++;this.routing?.abort();this.controller?.abort();await this.creation;await Promise.allSettled([this.tools.cancel(),this.retriever.close()]);if(this.running)await this.running;if(this.active&&!terminal.has(this.active.status)){this.active.status='cancelled';this.active.question=null;await this.save('task.cancelled');}this.emit('question',null);return this.active;}
  async wait(){await this.running;}
  async close(){if(this.active&&!terminal.has(this.active.status))await this.pause(this.active.id,'Application closed.');await this.tools.close();await this.retriever.close();await this.store.close();}
 }

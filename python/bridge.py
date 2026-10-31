@@ -90,6 +90,59 @@ def physical_input_hook():
   user32.TranslateMessage(ctypes.byref(msg));user32.DispatchMessageW(ctypes.byref(msg))
 threading.Thread(target=physical_input_hook,daemon=True).start()
 
+def known_folders():
+ import uuid
+ from ctypes import wintypes
+ ids={'Desktop':'B4BFCC3A-DB2C-424C-B029-7FE99A87C641','Documents':'FDD39AD0-238F-46AF-ADB4-6C85480369C7','Downloads':'374DE290-123F-4565-9164-39C4925E467B','Pictures':'33E28130-4E1E-4676-835A-98395C3BC3BB','Music':'4BD8D571-6D19-48D3-BE97-422220080E43','Videos':'18989B1D-99B5-455B-841C-AB7C74E4DDFC','Profile':'5E6C858F-0E22-4760-9AFE-EA3317B67173'}
+ call=ctypes.windll.shell32.SHGetKnownFolderPath;call.argtypes=[ctypes.c_void_p,wintypes.DWORD,wintypes.HANDLE,ctypes.POINTER(ctypes.c_void_p)];call.restype=ctypes.c_long
+ free=ctypes.windll.ole32.CoTaskMemFree;free.argtypes=[ctypes.c_void_p]
+ result={}
+ for name,identity in ids.items():
+  guid=ctypes.create_string_buffer(uuid.UUID(identity).bytes_le);pointer=ctypes.c_void_p()
+  try:
+   hr=call(guid,0,None,ctypes.byref(pointer))
+   if hr==0:result[name]={'path':ctypes.wstring_at(pointer),'exists':os.path.isdir(ctypes.wstring_at(pointer)),'source':'SHGetKnownFolderPath'}
+  finally:
+   if pointer:free(pointer)
+ return {'folders':result,'observedAt':int(time.time()*1000)}
+
+def process_identity(pid):
+ from ctypes import wintypes
+ kernel=ctypes.windll.kernel32;kernel.OpenProcess.restype=wintypes.HANDLE;kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD];kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+ handle=kernel.OpenProcess(0x1000,False,int(pid));result={'pid':pid,'executable':'','appId':''}
+ if not handle:return result
+ try:
+  size=wintypes.DWORD(32768);buf=ctypes.create_unicode_buffer(size.value)
+  kernel.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+  if kernel.QueryFullProcessImageNameW(handle,0,buf,ctypes.byref(size)):result['executable']=buf.value
+  call=kernel.GetApplicationUserModelId;call.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.UINT),wintypes.LPWSTR];length=wintypes.UINT(0)
+  if call(handle,ctypes.byref(length),None)==122:
+   app=ctypes.create_unicode_buffer(length.value)
+   if call(handle,ctypes.byref(length),app)==0:result['appId']=app.value
+ finally:kernel.CloseHandle(handle)
+ return result
+
+def inspect_app(target):
+ target=str(target)
+ if target.lower().endswith('.lnk'):
+  import win32com.client
+  pythoncom.CoInitialize()
+  try:target=win32com.client.Dispatch('WScript.Shell').CreateShortcut(target).TargetPath
+  finally:pythoncom.CoUninitialize()
+ appid=target[len('shell:AppsFolder\\'):] if target.startswith('shell:AppsFolder\\') else ''
+ windows=[];identities={}
+ def visit(h,_):
+  if not win32gui.IsWindowVisible(h):return
+  info=window_info(h);pids={info['pid']}
+  win32gui.EnumChildWindows(h,lambda child,_:pids.add(win32process.GetWindowThreadProcessId(child)[1]),None)
+  for pid in pids:
+   if pid not in identities:identities[pid]=process_identity(pid)
+   identity=identities[pid]
+   if (appid and identity['appId'].lower()==appid.lower()) or (not appid and identity['executable'] and os.path.normcase(os.path.abspath(identity['executable']))==os.path.normcase(os.path.abspath(target))):
+    windows.append({**info,'identity':identity});break
+ win32gui.EnumWindows(visit,None)
+ return {'target':target,'matched':bool(windows),'windows':windows,'observedAt':int(time.time()*1000)}
+
 def desktop_handle(op,a):
  if op=='muon_topmost':
   h=int(a['handle']); owner=int(a['ownerPid'])
@@ -98,6 +151,8 @@ def desktop_handle(op,a):
   return {'topmost':bool(win32gui.GetWindowLong(h,-20)&8)}
  global watching
  from pywinauto import Desktop
+ if op=='knownFolders':return known_folders()
+ if op=='appInspect':return inspect_app(a['target'])
  if op=='watch': watching=bool(a.get('enabled'));return {'watching':watching}
  if op=='windows':
   windows=[]
@@ -162,7 +217,12 @@ def desktop_handle(op,a):
   pythoncom.CoInitialize()
   try:
    for item in win32com.client.Dispatch('Shell.Application').NameSpace('shell:AppsFolder').Items():
-    if query in str(item.Name).lower():found.append({'name':str(item.Name),'target':'shell:AppsFolder\\'+str(item.Path)})
+    if query in str(item.Name).lower():
+     item_path=str(item.Path);item_name=str(item.Name)
+     # Desktop shortcuts may also appear in AppsFolder. They are aliases of
+     # the observed executable, not another packaged application variant.
+     if '!' not in item_path and any(x['name'].lower()==item_name.lower() for x in found):continue
+     found.append({'name':item_name,'target':item_path if os.path.isfile(item_path) else 'shell:AppsFolder\\'+item_path})
   except Exception:pass
   finally:pythoncom.CoUninitialize()
   for directory in os.environ.get('PATH','').split(os.pathsep):
@@ -170,8 +230,21 @@ def desktop_handle(op,a):
     for name in os.listdir(directory):
      if name.lower().endswith('.exe') and query in name.lower():found.append({'name':name,'target':os.path.join(directory,name)})
    except OSError:pass
-  unique={entry['target'].lower():entry for entry in found}
-  return {'apps':list(unique.values())[:100]}
+  unique={};pythoncom.CoInitialize()
+  try:
+   shell=win32com.client.Dispatch('WScript.Shell')
+   for entry in found:
+    identity=entry['target'].lower()
+    if identity.endswith('.lnk'):
+     try:
+      shortcut=shell.CreateShortcut(entry['target'])
+      if shortcut.TargetPath:identity=os.path.normcase(os.path.abspath(shortcut.TargetPath))+'|'+str(shortcut.Arguments)
+     except Exception:pass
+    elif os.path.isfile(entry['target']):identity=os.path.normcase(os.path.abspath(entry['target']))+'|'
+    existing=unique.get(identity)
+    if not existing or existing['name'].lower().endswith('.exe'):unique[identity]={**entry,'id':identity,'kind':'application'}
+  finally:pythoncom.CoUninitialize()
+  return {'apps':list(unique.values())[:100],'observedAt':int(time.time()*1000)}
  if op=='launch':
   import subprocess
   target=str(a['target'])
@@ -270,7 +343,7 @@ def desktop_handle(op,a):
 
 def handle(op, a):
  if op=='ping': return {'ok':True}
- if op in ['watch','windows','browserChallenge','browserNavigate','browsers','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost']: return desktop_handle(op,a)
+ if op in ['watch','windows','browserChallenge','browserNavigate','browsers','apps','launch','arrange','inspect','control','capture','input','focus','muon_topmost','knownFolders','appInspect']: return desktop_handle(op,a)
  if op=='foreground':
   h=win32gui.GetForegroundWindow(); return {'title':win32gui.GetWindowText(h),'handle':h}
  if op=='voices':

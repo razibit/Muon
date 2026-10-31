@@ -154,14 +154,14 @@ function cancelQuestionSpeechExcept(questionId:string){
  for(const job of speechQueue)if(job.questionId&&job.questionId!==questionId)cancelSpeechJob(job);
 }
 function startVoice(){
- if(voice)throw new Error('Voice is already active.');if(brain?.isRunning)throw new Error('Muon is still finishing the previous task. Wait for it to finish or stop it before starting another voice request.');if(!process.env.MODEL_API_KEY)throw new Error('Meta API key not configured.');
+ if(voice)throw new Error('Voice is already active.');if(!process.env.MODEL_API_KEY)throw new Error('Meta API key not configured.');
  cancelAllSpeech();
  speaking=false;emit('voiceSpeaking',false);
  const endpoint=process.env.AGENT_TEST==='1'&&process.env.AGENT_TEST_VOICE_URL?process.env.AGENT_TEST_VOICE_URL:'wss://api.meta.ai/v1/asr/realtime';
  const ws=new WebSocket(endpoint,{handshakeTimeout:20000});voice=ws;voiceRequested=true;clearVoiceTurn();const epoch=++voiceEpoch;const activeTurns=new Set<string>(),turnOrder=new Map<string,number>(),completed=new Map<string,string>();let nextOrder=0;let turnQuestion:{taskId:string;id:string}|null|undefined;let speechEndAt=0,transcriptAt=0;
  const captureQuestion=()=>{const q=brain.current?.status==='waiting'?brain.current.question:null;return q?{taskId:q.taskId,id:q.id}:null;};
  const sessionQuestion=captureQuestion();
- const commit=()=>{if(turnTimer)clearTimeout(turnTimer);turnTimer=null;const text=turnText.trim();turnText='';if(!text||!voiceRequested||epoch!==voiceEpoch||speaking)return;completed.clear();activeTurns.clear();turnOrder.clear();
+ const commit=()=>{if(turnTimer)clearTimeout(turnTimer);turnTimer=null;const text=turnText.trim();if(!text||!voiceRequested||epoch!==voiceEpoch)return;if(speaking){turnTimer=setTimeout(commit,100);return;}turnText='';completed.clear();activeTurns.clear();turnOrder.clear();
    const questionAtStart=turnQuestion===undefined?captureQuestion():turnQuestion;turnQuestion=undefined;voiceProcessing=true;speaking=true;emit('voiceProcessing',true);emit('utterance',text);
    const voiceTiming={speechEndAt,transcriptAt,commitAt:Date.now()};speechEndAt=0;transcriptAt=0;
    dispatchTracked('chat',{text,responseEpoch:epoch,questionAtStart,voiceTiming}).catch(err=>{if(epoch!==voiceEpoch)return;const q=brain.current?.status==='waiting'?brain.current.question:null;if(questionAtStart&&q?.id===questionAtStart.id&&q.taskId===questionAtStart.taskId){emit('questionError',{taskId:q.taskId,questionId:q.id,message:err.message});announce(err.message,q.id);}else{emit('warning',err.message);announce(err.message);}}).finally(async()=>{if(epoch!==voiceEpoch)return;await speechIdle();if(epoch!==voiceEpoch)return;voiceProcessing=false;speaking=!!activeSpeech;emit('voiceProcessing',false);emit('voiceTurnComplete',true);});
@@ -172,8 +172,7 @@ function startVoice(){
   if(e.type==='speechStart'){speechEndAt=0;transcriptAt=0;if(turnQuestion===undefined)turnQuestion=captureQuestion();const turn=String(e.turnId??'');if(turn){activeTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);}if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}}
   if(e.type==='speechEnd'){speechEndAt=Date.now();activeTurns.delete(String(e.turnId??''));if(!activeTurns.size&&turnText&&!turnTimer&&!speaking)turnTimer=setTimeout(commit,voicePauseMs);}
   if(e.type==='transcript')emit('transcript',{text:e.transcript,final:e.final});
-  if(e.type==='speechComplete'&&e.transcript&&speaking&&turnQuestion){const current=captureQuestion();if((turnQuestion.id||null)!==(current?.id||null)||(turnQuestion.taskId||null)!==(current?.taskId||null)){clearVoiceTurn();turnQuestion=undefined;activeTurns.clear();completed.clear();emit('warning','The question changed while you were speaking. Please answer the current question.');return;}}
-  if(e.type==='speechComplete'&&e.transcript&&!speaking&&voiceRequested){transcriptAt=Date.now();if(turnQuestion===undefined)turnQuestion=sessionQuestion;const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
+  if(e.type==='speechComplete'&&e.transcript&&voiceRequested){transcriptAt=Date.now();if(turnQuestion===undefined)turnQuestion=sessionQuestion;const turn=String(e.turnId??'');if(turn&&voiceCompletedTurns.has(turn))return;if(turn)voiceCompletedTurns.add(turn);if(!turnOrder.has(turn))turnOrder.set(turn,nextOrder++);completed.set(turn,String(e.transcript));let text='',shouldCommit=false;for(const [id,segment] of [...completed.entries()].sort((a,b)=>(turnOrder.get(a[0])??0)-(turnOrder.get(b[0])??0))){const parsed=parseEndPhrase(text,segment,endPhrases);text=parsed.text;shouldCommit=shouldCommit||parsed.commit;}turnText=text;if(turnTimer){clearTimeout(turnTimer);turnTimer=null;}if(!activeTurns.size&&turnText){if(shouldCommit)commit();else turnTimer=setTimeout(commit,voicePauseMs);}}
   if(e.type==='error')emit('warning',`Voice service error: ${String(e.message||'unknown')}`);
  }catch{}});
  ws.on('error',()=>{if(epoch===voiceEpoch)emit('warning','Voice connection failed.');});
@@ -184,10 +183,8 @@ function startVoice(){
 async function chat(text:string,responseEpoch?:number,questionAtStart?:{taskId:string;id:string}|null,voiceTiming?:{speechEndAt:number;transcriptAt:number;commitAt:number}){
  const startGeneration=generation;
  const current=brain.current?.status==='waiting'?brain.current.question:null;
- if(responseEpoch!==undefined&&questionAtStart!==undefined&&((questionAtStart?.id||null)!==(current?.id||null)||(questionAtStart?.taskId||null)!==(current?.taskId||null)))throw new Error('The question changed while you were speaking. Please answer the current question.');
- if(current){const q=current;await brain.answer(q.taskId,q.id,parseQuestionAnswer(q,text));}
- else {const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';const task=await brain.submit(text,{browser});if(voiceTiming){const {speechEndAt,transcriptAt,commitAt}=voiceTiming;await store.call('event',{taskId:task.id,kind:'voice.timing',data:{transcriptionAfterEndMs:speechEndAt&&transcriptAt>=speechEndAt?transcriptAt-speechEndAt:null,pauseAfterTranscriptMs:transcriptAt?Math.max(0,commitAt-transcriptAt):null,speechEndToTaskMs:speechEndAt?Math.max(0,Date.now()-speechEndAt):null}});}}
- await brain.wait();const task=brain.current;const reply=task?.result?.summary||task?.question?.question||task?.error||'Task started.';
+ const browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)return 'Cancelled.';const routed=await brain.message(text,{browser},responseEpoch!==undefined?questionAtStart:undefined);if(routed.reply)return routed.reply;const routedTask=routed.task;if(voiceTiming&&routedTask){const {speechEndAt,transcriptAt,commitAt}=voiceTiming;await store.call('event',{taskId:routedTask.id,kind:'voice.timing',data:{transcriptionAfterEndMs:speechEndAt&&transcriptAt>=speechEndAt?transcriptAt-speechEndAt:null,pauseAfterTranscriptMs:transcriptAt?Math.max(0,commitAt-transcriptAt):null,speechEndToTaskMs:speechEndAt?Math.max(0,Date.now()-speechEndAt):null}});}
+ if(responseEpoch===undefined)await brain.wait();const task=brain.current;const reply=task?.result?.summary||task?.question?.question||task?.error||'Task started.';
  if(responseEpoch!==undefined&&responseEpoch===voiceEpoch)await speechIdle();return reply;
 }
 let stopPromise:Promise<any>|null=null;
@@ -200,7 +197,7 @@ async function stopActiveWork(){
 async function dispatchTracked(op:string,a:any={}){if(op==='stop')return stopActiveWork();if(stopPromise)await stopPromise;return dispatch(op,a);}
 async function dispatch(op:string,a:any={}){switch(op){
  case 'state':return {tasks:await brain.list(),currentTask:brain.current,configured:!!process.env.MODEL_API_KEY,browser:tools.browser.connected,browserConfig:await store.call('config',{key:'browser'}),memory:await store.call('memory')};
- case 'submitTask':{const startGeneration=generation,browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)throw new Error('Task cancelled before execution');return brain.submit(String(a.text||''),{browser,...a.context});}
+ case 'submitTask':{const startGeneration=generation,browser=await store.call('config',{key:'browser'});if(startGeneration!==generation)throw new Error('Task cancelled before execution');return (await brain.message(String(a.text||''),{browser,...a.context})).task||null;}
  case 'recordUiTiming':{if(!['previewPaintMs','graphPaintMs'].includes(a.metric)||typeof a.taskId!=='string'||!Number.isFinite(a.latencyMs)||a.latencyMs<0||a.latencyMs>86400000)throw new Error('Invalid UI timing');if(!await brain.get(a.taskId))throw new Error('Task not found');await store.call('event',{taskId:a.taskId,kind:'timing.ui',data:{metric:a.metric,latencyMs:Math.round(a.latencyMs),from:'task-created',scope:'tasks-view'}});return true;}
  case 'answerQuestion':return brain.answer(a.taskId,a.questionId,a.value);
  case 'muonPromptTopmost':{const handle=Number(a.handle);if(!Number.isSafeInteger(handle)||handle<=0)throw new Error('Invalid Muon window handle.');return nativeCall('muon_topmost',{handle,ownerPid:process.ppid},5000);}
