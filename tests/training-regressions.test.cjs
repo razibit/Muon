@@ -1,12 +1,12 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {groundExplicitUrl,validateMediaOutcome,validateGoalVerifications,validateResourceTypes,validateRoutedIntent,plannerTools,validateAskNode,validateRequiredToolArgs}=require('../dist/worker/brain/model.cjs');
-const {guardMessagingTraining,guardDocumentTraining,guardFileTraining,guardLayoutTraining,guardVisualTraining,guardCanvaTraining,boundBrowserProfile,selectBoundBrowserTab,restoreBrowserCheckpoint}=require('../dist/worker/brain/tools.cjs');
+const {groundExplicitUrl,loadTrainingReferenceImage,tightenPlanSchema,validateMediaOutcome,validateGoalVerifications,validateReconciliationEvidence,validateDirectGoalCoverage,validateEffectReferences,validateReturnTypes,validateResourceTypes,validateRoutedIntent,plannerTools,validateAskNode,validateRequiredToolArgs}=require('../dist/worker/brain/model.cjs');
+const {guardMessagingTraining,guardDocumentTraining,guardFileTraining,guardLayoutTraining,guardVisualTraining,guardCanvaTraining,boundBrowserProfile,ensureBoundBrowserProfile,selectBoundBrowserTab,openBoundCanvaTraining,restoreBrowserCheckpoint}=require('../dist/worker/brain/tools.cjs');
 const {deriveLocalContract,prepareReusableFrame,localContractCompatible,localBindingsAuthorized}=require('../dist/worker/brain/local-contract.cjs');
 const {validateGraph,validateDataflow}=require('../dist/worker/brain/graph.cjs');
 const {appIdentityTerms,exactAppMatch,resolveResources,folderIdentityTerms,explicitBrowserProfile}=require('../dist/worker/brain/resources.cjs');
 const {evaluateGrid,validateLessonEvidence,validateLessonEvidenceSet,canvaSelectionGeometry}=require('../dist/worker/brain/training-evaluate.cjs');
-const {sameObservedUrl,observedNavigationEffects,observedCanvaCreationEffects}=require('../dist/worker/brain/verification.cjs');
+const {sameObservedUrl,observedNavigationEffects,observedTabSelectionEffects,observedCanvaCreationEffects}=require('../dist/worker/brain/verification.cjs');
 
 test('a named browser profile is resolved before opening and cannot be replaced by a fresh profile',async()=>{
  const profiles=[{id:'old',name:'hi',channel:'chrome',connected:false},{id:'hey',name:'hey',channel:'chrome',connected:true},{id:'hi',name:'hi',channel:'chrome',connected:true}];
@@ -20,6 +20,9 @@ test('a named browser profile is resolved before opening and cannot be replaced 
  assert.equal(boundBrowserProfile({requireExisting:false},{facts:{context:{}},request:'Open a public page'}),undefined);
  assert.equal(explicitBrowserProfile('Chrome profile hey','Open in Chrome profile hi'),undefined);
  assert.deepEqual(explicitBrowserProfile('Chrome','Open in Chrome profile hey',['hey']),{name:'hey',channel:'chrome'});
+ assert.deepEqual(explicitBrowserProfile('Chrome profile hey already-open whiteboard','In Chrome profile hey use the board'),{name:'hey',channel:'chrome'});
+ assert.deepEqual(explicitBrowserProfile('hey','In Chrome profile hey reload the board'),{name:'hey',channel:undefined});
+ assert.equal(explicitBrowserProfile('Chrome profile hey already-open whiteboard','In Chrome profile hello use the board'),undefined);
  const unavailable=structuredClone(task);unavailable.context={};unavailable.request='Open in Chrome profile missing';unavailable.intent.goal.resources[0].query='Chrome profile missing';
  await assert.rejects(resolveResources(unavailable,tools,store,new AbortController().signal),e=>e.code==='RESOURCE_REQUIRED'&&e.notDispatched);
  const duplicate=structuredClone(task);duplicate.context={};duplicate.request='Open in Chrome profile hi';duplicate.intent.goal.resources[0].query='Chrome profile hi';await resolveResources(duplicate,tools,store,new AbortController().signal);assert.equal(duplicate.context.resolvedBrowserProfileId,'hi');
@@ -41,6 +44,7 @@ test('Canva drawing stays in the new editor and pointer input stays inside its c
  const designUrl='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl},capture={captureId:'capture',tabId:12,url:designUrl,width:1000,height:1000},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-08',environment:'live',canvaEditing:editing,canvaCapture:capture}}}},browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:12},observe:async()=>({url:designUrl}),element:async({role})=>({bounds:role==='main'?{x:100,y:100,width:800,height:800}:{x:0,y:100,width:99,height:800}})};
  await guardCanvaTraining('browser.select',{tabId:12},ctx,browser,'write');await guardCanvaTraining('browser.act',{action:'click',role:'tab',name:'Elements'},ctx,browser,'write');await guardCanvaTraining('browser.pointer',{captureId:'capture',action:'click',points:[{x:500,y:500}]},ctx,browser,'write');
  await guardCanvaTraining('browser.pointer',{captureId:'capture',action:'click',points:[{x:50,y:500}]},ctx,browser,'write');await assert.rejects(guardCanvaTraining('browser.pointer',{captureId:'capture',action:'drag',points:[{x:50,y:500},{x:500,y:500}]},ctx,browser,'write'),e=>e.notDispatched);
+ editing.resizeMoveBaseline={width:200,height:200};await assert.rejects(guardCanvaTraining('browser.act',{action:'click',role:'button',name:'Add Heart graphic to the canvas'},ctx,browser,'write'),e=>e.notDispatched);await assert.rejects(guardCanvaTraining('browser.pointer',{captureId:'capture',action:'stroke',points:[{x:500,y:500},{x:600,y:600}]},ctx,browser,'write'),e=>e.notDispatched);delete editing.resizeMoveBaseline;
  for(const [tool,args,view] of [['browser.select',{tabId:10},browser],['browser.act',{action:'click',role:'button',name:'Share'},browser],['browser.run',{},browser],['browser.pointer',{captureId:'capture',action:'click',points:[{x:20,y:20}]},browser],['browser.pointer',{captureId:'stale',action:'click',points:[{x:500,y:500}]},browser],['browser.act',{action:'click',role:'button',name:'Draw'},{...browser,observe:async()=>({url:'https://www.canva.com/design/old/key/edit'})}]])await assert.rejects(guardCanvaTraining(tool,args,ctx,view,'write'),e=>e.notDispatched);
  const task={context:{training:{lessonId:'lesson-08',canvaEditing:editing}}},evidence={tool:'browser.capture',content:{...capture}};assert.equal(validateLessonEvidence(task,'heart-visible',evidence),true);assert.equal(validateLessonEvidence(task,'heart-visible',{...evidence,content:{...capture,tabId:10}}),false);
 });
@@ -54,13 +58,48 @@ test('Canva resize assessment requires smaller geometry, rightward movement, col
  assert.equal(validateLessonEvidenceSet(task,{...evidence,'selection-bottom-right':corner('Resize selection from bottom right corner',375,310)}),false);
  assert.equal(validateLessonEvidenceSet(task,{...evidence,'selection-top-left':corner('Resize selection from top left corner',100,110),'selection-bottom-right':corner('Resize selection from bottom right corner',250,260)}),false);
  assert.equal(validateLessonEvidenceSet(task,{...evidence,'heart-visible':{...shot,content:{...shot.content,width:900}}}),false);
+ const zoomTask=structuredClone(task);zoomTask.context.training.canvaEditing.resizeMoveBaseline.zoom='100%';const newHeight={...shot,content:{...shot.content,height:650}},zoomColor={...color,content:{...color.content,text:'Canvas\n100%\n'}};
+ assert.equal(validateLessonEvidenceSet(zoomTask,{...evidence,'heart-visible':newHeight,'heart-color':zoomColor}),true);assert.equal(validateLessonEvidenceSet(zoomTask,{...evidence,'heart-visible':newHeight,'heart-color':{...zoomColor,content:{...zoomColor.content,text:'Canvas\n75%\n'}}}),false);
  assert.equal(validateLessonEvidence(task,'heart-color',{...color,content:{...color.content,snapshot:'- image "Blue, Heart"'}}),false);
  assert.equal(validateLessonEvidence(task,'selection-top-left',{...top,content:{...top.content,url:'https://www.canva.com/design/old/key/edit'}}),false);
+});
+test('Canva persistence training reloads only its saved training editor',async()=>{
+ const url='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl:url,exercise:'persistence'},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-08',environment:'live',canvaEditing:editing}}}},page={url,profileId:'hey',tabId:12,securityChallenge:false,snapshot:'- menuitem "All changes saved"\n- image "Vivid red, Heart"'},browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:12},observe:async()=>page};
+ await guardCanvaTraining('browser.navigate',{url},ctx,browser,'write');await assert.rejects(guardCanvaTraining('browser.navigate',{url:'https://www.canva.com/design/old/key/edit'},ctx,browser,'write'),e=>e.notDispatched);await assert.rejects(guardCanvaTraining('browser.act',{action:'click',role:'button',name:'Add Heart graphic to the canvas'},ctx,browser,'write'),e=>e.notDispatched);await assert.rejects(guardCanvaTraining('browser.navigate',{url},ctx,{...browser,observe:async()=>({...page,snapshot:'- menuitem "Saving"'})},'write'),e=>e.notDispatched);
+ const task={context:{training:{lessonId:'lesson-08',canvaEditing:editing}}};assert.equal(validateLessonEvidence(task,'persisted-heart',{tool:'browser.observe',content:page}),true);assert.equal(validateLessonEvidence(task,'persisted-heart',{tool:'browser.observe',content:{...page,snapshot:'- menuitem "All changes saved"'}}),false);
+});
+test('logo training confines native drawing and requires a recorded stroke for assessment',async()=>{
+ const url='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl:url,exercise:'logo',reference:{sha256:'pinned'}},capture={captureId:'capture',tabId:12,url,width:1000,height:1000},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-09',environment:'live',canvaEditing:editing,canvaCapture:capture}}}},browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:12},observe:async()=>({url}),element:async()=>({bounds:{x:100,y:100,width:800,height:800}})};
+ await guardCanvaTraining('browser.pointer',{captureId:'capture',action:'stroke',points:[{x:500,y:500},{x:600,y:600}]},ctx,browser,'write');
+ for(const [tool,args] of [['browser.act',{action:'click',role:'tab',name:'Uploads'}],['browser.act',{action:'upload',role:'button',name:'Add image'}],['browser.act',{action:'click',role:'button',name:'Meta logo graphic'}],['browser.run',{}]])await assert.rejects(guardCanvaTraining(tool,args,ctx,browser,'write'),e=>e.notDispatched);
+ const task={context:{training:{lessonId:'lesson-09',canvaEditing:editing},completedEffects:[]}},page={tool:'browser.observe',content:{url,profileId:'hey',tabId:12,snapshot:'- menuitem "All changes saved"'}},shot={tool:'browser.capture',content:capture};assert.equal(validateLessonEvidence(task,'logo-native',page),false);task.context.completedEffects.push({tool:'browser.pointer',args:{action:'stroke'}});assert.equal(validateLessonEvidence(task,'logo-native',page),true);assert.equal(validateLessonEvidence(task,'logo-native',{...page,content:{...page.content,snapshot:'- menuitem "Saving"'}}),false);assert.equal(validateLessonEvidence(task,'logo-reference',shot),true);assert.equal(validateLessonEvidence(task,'logo-visible',{...shot,content:{...capture,tabId:10}}),false);
+});
+test('stroke selection practice permits only selecting the isolated canvas object',async()=>{
+ const url='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl:url,exercise:'select-stroke'},capture={captureId:'capture',tabId:12,url,width:1000,height:1000},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-09',environment:'live',canvaEditing:editing,canvaCapture:capture}}}},browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:12},observe:async()=>({url}),element:async()=>({bounds:{x:100,y:100,width:800,height:800}})};
+ await guardCanvaTraining('browser.act',{action:'click',role:'button',name:'Select'},ctx,browser,'write');await guardCanvaTraining('browser.pointer',{captureId:'capture',action:'click',points:[{x:500,y:500}]},ctx,browser,'write');
+ for(const [tool,args] of [['browser.act',{action:'click',role:'button',name:'Draw'}],['browser.act',{action:'fill',role:'textbox',name:'Text',value:'changed'}],['browser.pointer',{captureId:'capture',action:'stroke',points:[{x:500,y:500},{x:600,y:600}]}]])await assert.rejects(guardCanvaTraining(tool,args,ctx,browser,'write'),e=>e.notDispatched);
+ const task={context:{training:{lessonId:'lesson-09',canvaEditing:editing}}},selection={tool:'browser.selection',content:{profileId:'hey',tabId:12,url,x:100,y:120,width:200,height:150,observedAt:1000}},shot={tool:'browser.capture',content:capture};assert.equal(validateLessonEvidence(task,'selection-bounds',selection),true);assert.equal(validateLessonEvidence(task,'selection-visible',shot),true);assert.equal(validateLessonEvidence(task,'selection-bounds',{...selection,content:{...selection.content,tabId:99}}),false);assert.equal(validateLessonEvidence(task,'selection-bounds',{...selection,content:{...selection.content,width:0}}),false);
+});
+test('the official reference supplied to the model must remain the pinned local JPEG',t=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto'),root=fs.mkdtempSync(path.join(os.tmpdir(),'muon-reference-')),folder=path.join(root,'user-data','training-references');fs.mkdirSync(folder,{recursive:true});t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const file=path.join(folder,'reference.jpg'),data=Buffer.from([0xff,0xd8,0xff,1,2,3]),url='https://www.meta.com/brand/resources/meta/company-brand/',sha256=crypto.createHash('sha256').update(data).digest('hex');fs.writeFileSync(file,data);const reference={file,url,sha256,rubric:['shape']};
+ assert.match(loadTrainingReferenceImage(reference,root).imageDataUrl,/^data:image\/jpeg;base64,/);assert.equal(loadTrainingReferenceImage(undefined,root),undefined);assert.throws(()=>loadTrainingReferenceImage({...reference,sha256:'wrong'},root),/changed/);const outside=path.join(root,'outside.jpg');fs.writeFileSync(outside,data);assert.throws(()=>loadTrainingReferenceImage({...reference,file:outside},root),/unavailable/);
 });
 test('selecting a named profile tab connects that paired profile without opening or focusing a tab',async()=>{
  const calls=[],browser={sessionInfo:{mode:'',profileId:''},listProfiles:async()=>[{id:'hey',paired:true,connected:true,channel:'chrome'}],connect:async(...args)=>{calls.push(['connect',args[3].profileId]);browser.sessionInfo={mode:'muon',profileId:'hey'};},tabs:async()=>({tabs:[{id:11}]}),select:async(_i,_s,id,profile)=>{calls.push(['select',id,profile]);return {tabId:id};}},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey'}}};
  assert.equal((await selectBoundBrowserTab(browser,{tabId:11},ctx)).tabId,11);assert.deepEqual(calls,[['connect','hey'],['select',11,'hey']]);
  await assert.rejects(selectBoundBrowserTab(browser,{tabId:12},ctx),e=>e.notDispatched);await assert.rejects(selectBoundBrowserTab(browser,{tabId:11,profileId:'hi'},ctx),e=>e.notDispatched);
+});
+test('a bound browser session reconnects only the requested paired and connected profile',async()=>{
+ const calls=[],browser={sessionInfo:{mode:'',profileId:''},listProfiles:async()=>[{id:'hey',paired:true,connected:true,channel:'chrome'},{id:'hi',paired:true,connected:true,channel:'chrome'}],connect:async(_profile,channel,_signal,options)=>{calls.push({channel,options});browser.sessionInfo={mode:'muon',profileId:options.profileId};}};
+ await ensureBoundBrowserProfile(browser,'hey',new AbortController().signal);assert.equal(calls.length,1);assert.equal(calls[0].options.profileId,'hey');assert.equal(calls[0].options.scopeProfile,true);await ensureBoundBrowserProfile(browser,'hey',new AbortController().signal);assert.equal(calls.length,1);
+ await assert.rejects(ensureBoundBrowserProfile(browser,'missing',new AbortController().signal),e=>e.notDispatched);assert.equal(calls.length,1);
+});
+test('opening a training editor reuses its exact observed tab without navigating or creating a tab',async()=>{
+ const url='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl:url,exercise:'logo'},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-09',environment:'live',canvaEditing:editing}}}},calls=[],browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:12},listProfiles:async()=>[],connect:async()=>{throw Error('unexpected connection');},tabs:async()=>({tabs:[{id:12,profileId:'hey',url}]}),select:async(_index,_signal,id,profile)=>calls.push({id,profile}),observe:async()=>({url}),element:async()=>({})};
+ await guardCanvaTraining('browser.open',{url,profileId:'hey'},ctx,browser,'write');assert.deepEqual(await openBoundCanvaTraining(browser,{url,profileId:'hey'},ctx),{profileId:'hey',tabId:12,url,reused:true,verified:false});assert.deepEqual(calls,[{id:12,profile:'hey'}]);
+ for(const args of [{url:'https://www.canva.com/design/other/key/edit'},{url,profileId:'hi'},{url,requireExisting:false}])await assert.rejects(openBoundCanvaTraining(browser,args,ctx),e=>e.notDispatched);
+ await assert.rejects(openBoundCanvaTraining({...browser,tabs:async()=>({tabs:[{id:12,profileId:'hey',url:'https://www.canva.com/'}]})},{url},ctx),e=>e.notDispatched);editing.exercise='persistence';await assert.rejects(openBoundCanvaTraining(browser,{url},ctx),e=>e.notDispatched);
 });
 test('a browser checkpoint restores only its last unambiguous tab after a restart',async()=>{
  const browser={sessionInfo:{connected:false,mode:'',profileId:''},listProfiles:async()=>[{id:'hey',paired:true,connected:true,channel:'chrome'}],connect:async()=>{browser.sessionInfo={connected:true,mode:'muon',profileId:'hey'};},tabs:async()=>({tabs:[{id:11}]}),select:async(_i,_s,id,profile)=>({tabId:id,profileId:profile})};
@@ -68,6 +107,11 @@ test('a browser checkpoint restores only its last unambiguous tab after a restar
  assert.deepEqual(await restoreBrowserCheckpoint(browser,ctx),{profileId:'hey',tabId:11});assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
  browser.sessionInfo={connected:false,mode:'',profileId:''};ctx.facts.pendingAction={tool:'browser.open'};assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
  delete ctx.facts.pendingAction;ctx.facts.context.completedEffects.push({tool:'browser.navigate',args:{url:'https://example.com/'}});assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
+});
+test('a rebound Canva checkpoint checks the new URL and profile again before selecting it',async()=>{
+ const url='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:23,designUrl:url,rebind:{previousTabId:12,tabId:23,profileId:'hey',designUrl:url}},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{canvaEditing:editing},completedEffects:[{tool:'browser.select',args:{profileId:'hey',tabId:12}}]}}},calls=[],browser={sessionInfo:{connected:false,mode:'',profileId:''},listProfiles:async()=>[{id:'hey',paired:true,connected:true,channel:'chrome'}],connect:async()=>{browser.sessionInfo={connected:true,mode:'muon',profileId:'hey',tabId:null};},tabs:async()=>({tabs:[{id:23,profileId:'hey',url}]}),select:async(_i,_s,id,profile)=>{calls.push({id,profile});browser.sessionInfo.tabId=id;}};
+ assert.deepEqual(await restoreBrowserCheckpoint(browser,ctx),{profileId:'hey',tabId:23});assert.deepEqual(calls,[{id:23,profile:'hey'}]);assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
+ browser.sessionInfo.tabId=null;browser.tabs=async()=>({tabs:[{id:23,profileId:'hey',url:'https://www.canva.com/design/other/key/edit'}]});await assert.rejects(restoreBrowserCheckpoint(browser,ctx),e=>e.notDispatched);
 });
 
 test('a passing playback assessment cannot override paused, ad, wrong ID or missing mute evidence',()=>{
@@ -192,6 +236,34 @@ test('routed goals reject missing state checks and duplicate outcome IDs before 
  assert.throws(()=>validateRoutedIntent(intent,tools),/distinct ID/);intent.goal.outcomes[1].id='second';assert.doesNotThrow(()=>validateRoutedIntent(intent,tools));
  intent.goal.outcomes=[{id:'url',description:'URL contains example.com',kind:'information'}];assert.throws(()=>validateRoutedIntent(intent,tools),/specified value condition/);
 });
+test('visible content after reload is not assumed to stay selected',()=>{
+ const intent={kind:'task',reply:'',request:'Reload the page and verify the heart remains visible',contextDependent:false,corrections:[],goal:{objective:'Reload the page',resources:[],outcomes:[{id:'heart',description:'Heart remains visible',kind:'state',check:{tool:'browser.selection',field:'redHeart',op:'equals',value:true}}],permittedTools:['browser.selection','browser.observe']}},tools=['browser.selection','browser.observe'].map(name=>({name,effect:'read',...toolSchemas(name,{})}));
+ assert.throws(()=>validateRoutedIntent(intent,tools),/Selection may not survive/);intent.goal.outcomes[0].check={tool:'browser.observe',field:'snapshot',op:'contains',value:'Heart'};assert.doesNotThrow(()=>validateRoutedIntent(intent,tools));
+});
+test('a direct initial plan must cover each required outcome before dispatch',()=>{
+ const goal={outcomes:[{id:'url'},{id:'new-tab'}]},p={entry:'read',nodes:[{id:'read',kind:'observe',next:'check'},{id:'check',kind:'verify',outcomeId:'url',next:'done'},{id:'done',kind:'return'}]};
+ assert.throws(()=>validateDirectGoalCoverage(p,goal),/new-tab/);
+ p.nodes[1].next='checkTab';p.nodes.push({id:'checkTab',kind:'verify',outcomeId:'new-tab',next:'done'});assert.doesNotThrow(()=>validateDirectGoalCoverage(p,goal));
+ p.nodes[1].next='done';assert.throws(()=>validateDirectGoalCoverage(p,goal),/new-tab/);
+ p.nodes.push({id:'child',kind:'call'});assert.doesNotThrow(()=>validateDirectGoalCoverage(p,goal));
+});
+test('structured planner output requires next on non-return nodes and forbids it on return nodes',()=>{
+ const {z}=require('zod'),{zodToJsonSchema}=require('zod-to-json-schema'),{procedureSchema}=require('../dist/worker/brain/graph.cjs'),schema=tightenPlanSchema(zodToJsonSchema(z.object({procedure:procedureSchema,inputs:z.record(z.unknown())}).strict(),{$refStrategy:'none'})),variants=schema.properties.procedure.properties.nodes.items.anyOf;
+ for(const variant of variants){if(variant.properties.kind.const==='return'){assert.equal(Object.hasOwn(variant.properties,'next'),false);assert.equal(variant.required.includes('next'),false);}else{assert.equal(variant.required.includes('next'),true);assert.ok(variant.properties.next);}}
+});
+test('verification cannot name a screenshot or unknown outcome as a dispatched effect',()=>{
+ const p={nodes:[{id:'draw',kind:'action'},{id:'child',kind:'call'},{id:'capture',kind:'observe'},{id:'check',kind:'verify',effects:['draw','child']}]};assert.doesNotThrow(()=>validateEffectReferences(p));p.nodes[3].effects=['capture'];assert.throws(()=>validateEffectReferences(p),/not a read/);p.nodes[3].effects=['logo-drawn'];assert.throws(()=>validateEffectReferences(p),/known action/);assert.doesNotThrow(()=>validateEffectReferences(p,[{nodeId:'logo-drawn'}]));
+});
+test('planning rejects screenshot metadata as visual or interrupted-action proof',()=>{
+ const capture={id:'capture',kind:'observe',tool:'browser.capture',args:{},output:'shot'},check={id:'check',kind:'verify',outcomeId:'logo',effects:['draw'],condition:{ref:'locals.shot.captureId',op:'exists'}},p={nodes:[capture,check]},goal={outcomes:[{id:'logo',kind:'information',description:'Draw the logo'}]};
+ assert.throws(()=>validateGoalVerifications(p,goal),/Screenshot metadata/);check.effects=[];assert.throws(()=>validateGoalVerifications(p,goal),/Screenshot metadata/);
+ goal.outcomes[0].check={tool:'browser.capture',field:'captureId',op:'exists'};assert.doesNotThrow(()=>validateGoalVerifications(p,goal));
+ const action={kind:'action',tool:'browser.pointer',reconciliation:{tool:'browser.capture'}};assert.throws(()=>validateReconciliationEvidence({nodes:[action]}),/Screenshot metadata/);action.reconciliation.tool='browser.element';assert.doesNotThrow(()=>validateReconciliationEvidence({nodes:[action]}));
+});
+test('a planner cannot return an observation object or unwrapped child result as a string',()=>{
+ const p={entry:'observe',inputs:[],outputs:[{name:'logoResult',type:'string'},{name:'savedState',type:'string'}],nodes:[{id:'observe',kind:'observe',tool:'browser.observe',output:'page',next:'call'},{id:'call',kind:'call',output:'child',next:'done'},{id:'done',kind:'return',values:{logoResult:{$ref:'locals.child'},savedState:{$ref:'locals.page'}}}]},tools=[{name:'browser.observe',outputSchema:{type:'object'}}];
+ assert.throws(()=>validateReturnTypes(p,tools),/logoResult expects string.*object/);p.nodes[2].values.logoResult={$ref:'locals.child.logoResult'};assert.throws(()=>validateReturnTypes(p,tools),/savedState expects string.*object/);p.nodes[2].values.savedState={$ref:'locals.page.text'};assert.doesNotThrow(()=>validateReturnTypes(p,tools));delete p.nodes[2].values.savedState;assert.throws(()=>validateReturnTypes(p,tools),/missing declared output/);
+});
 test('a tab list cannot be routed as a scalar page URL observation',()=>{
  const intent={kind:'task',reply:'',request:'Open the page',contextDependent:false,corrections:[],goal:{objective:'Open the page',resources:[],outcomes:[{id:'url',description:'Exact URL',kind:'state',check:{tool:'browser.tabs',field:'url',op:'equals',value:'https://example.com/'}}],permittedTools:['browser.tabs','browser.observe']}};
  const tools=['browser.tabs','browser.observe'].map(name=>({name,effect:'read',...toolSchemas(name,{})}));assert.throws(()=>validateRoutedIntent(intent,tools),/browser\.tabs has no output field url/);intent.goal.outcomes[0].check.tool='browser.observe';assert.doesNotThrow(()=>validateRoutedIntent(intent,tools));
@@ -213,6 +285,17 @@ test('the planner cannot delegate its own tool call to the user',()=>{
 });
 test('planner catches omitted required locator arguments before execution',()=>{
  const tool={inputSchema:{required:['role','name']}};assert.throws(()=>validateRequiredToolArgs({tool:'browser.element',args:{role:'button'}},tool),/requires argument name/);assert.doesNotThrow(()=>validateRequiredToolArgs({tool:'browser.element',args:{role:'button',name:{$ref:'inputs.name'}}},tool));
+});
+test('browser clicks need no value while editing actions require one',()=>{
+ const schema=toolSchemas('browser.act',{}).inputSchema,tool={inputSchema:schema};assert.deepEqual(schema.required,['role','name','action']);
+ assert.doesNotThrow(()=>validateRequiredToolArgs({tool:'browser.act',args:{role:'tab',name:'Tools',action:'click'}},tool));
+ for(const action of ['fill','press','select','check','upload'])assert.throws(()=>validateRequiredToolArgs({tool:'browser.act',args:{role:'textbox',name:'Target',action}},tool),/requires argument value/);
+ assert.doesNotThrow(()=>validateRequiredToolArgs({tool:'browser.act',args:{role:'textbox',name:'Target',action:'fill',value:''}},tool));
+});
+test('pointer plans reject coordinate pairs and accept typed x-y objects',()=>{
+ const schema=toolSchemas('browser.pointer',{}).inputSchema,tool={inputSchema:schema},base={tool:'browser.pointer',args:{action:'stroke',captureId:'capture'}};
+ assert.deepEqual(schema.properties.points.items.required,['x','y']);assert.throws(()=>validateRequiredToolArgs({...base,args:{...base.args,points:[[420,590],[418,550]]}},tool),/objects with numeric x and y/);
+ assert.doesNotThrow(()=>validateRequiredToolArgs({...base,args:{...base.args,points:[{x:420,y:590},{x:418,y:550}]}},tool));assert.doesNotThrow(()=>validateRequiredToolArgs({...base,args:{...base.args,points:{$ref:'inputs.points'}}},tool));assert.throws(()=>validateRequiredToolArgs({...base,args:{...base.args,points:[{x:1001,y:5},{x:5,y:5}]}},tool),/between 0 and 1000/);
 });
 
 test('a missing URL input is grounded only from one explicit URL',()=>{
@@ -239,6 +322,11 @@ test('simulated messaging assessment requires the exact page and independent rec
 test('navigation evidence checks the exact current URL and only its own earlier effect',()=>{
  const url='https://example.com/path',task={context:{unverified:[{id:'own',frameId:'one',step:1,tool:'browser.open',args:{url}},{id:'other',frameId:'two',step:1,tool:'browser.open',args:{url}},{id:'write',frameId:'one',step:1,tool:'browser.act',args:{url}},{id:'later',frameId:'one',step:4,tool:'browser.open',args:{url}}]}};
  assert.deepEqual(observedNavigationEffects(task,'one',3,{url}),['own']);assert.deepEqual(observedNavigationEffects(task,'one',3,{url:'https://example.com/other'}),[]);assert.deepEqual(observedNavigationEffects(task,'one',3,{url,securityChallenge:true}),[]);assert.equal(sameObservedUrl(url,{url:'https://other.example/path'}),false);
+});
+test('tab selection is verified only by a later observation of the same tab and profile',()=>{
+ const task={context:{resolvedBrowserProfileId:'hey',unverified:[{id:'match',frameId:'f',step:1,tool:'browser.select',args:{tabId:12}},{id:'other-frame',frameId:'g',step:1,tool:'browser.select',args:{profileId:'hey',tabId:12}},{id:'other-tab',frameId:'f',step:1,tool:'browser.select',args:{profileId:'hey',tabId:13}},{id:'later',frameId:'f',step:4,tool:'browser.select',args:{profileId:'hey',tabId:12}}]}};
+ assert.deepEqual(observedTabSelectionEffects(task,'f',3,{profileId:'hey',tabId:12}),['match']);assert.deepEqual(observedTabSelectionEffects(task,'f',3,{profileId:'hi',tabId:12}),[]);assert.deepEqual(observedTabSelectionEffects(task,'f',3,{profileId:'hey',tabId:12,securityChallenge:true}),[]);
+ delete task.context.resolvedBrowserProfileId;assert.deepEqual(observedTabSelectionEffects(task,'f',3,{profileId:'hey',tabId:12}),[]);
 });
 test('Notepad training confines writes to its empty named document',async t=>{
  const fs=require('node:fs'),os=require('node:os'),path=require('node:path');

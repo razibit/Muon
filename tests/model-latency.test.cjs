@@ -1,6 +1,13 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {MetaPlanner,metaTransport,validateLearnExpansion,compactPlanningEvidence}=require('../dist/worker/brain/model.cjs');
+const {MetaPlanner,metaTransport,validateLearnExpansion,compactPlanningEvidence,compactTrainingPlanningContext,prepareModelPayload,summarizePlanningProcedure}=require('../dist/worker/brain/model.cjs');
+
+test('recovery receives the current trainer hint without changing the user goal',async()=>{
+ const payloads=[],planner=new MetaPlanner(async(_system,payload)=>{payloads.push(payload);return {kind:'investigate',strategy:'Inspect',instruction:'Inspect',question:'',purpose:'information'};},{call:async()=>[]});
+ const task={id:'t',request:'Complete the logo',intent:{goal:{objective:'Complete the logo'}},context:{guidance:['Old hint','Click Position'],guidanceSources:['trainer','trainer']},error:'Trainer supplied additional guidance'};
+ await planner.recover(task,{events:[]},[],new AbortController().signal);assert.equal(payloads[0].task.trainerGuidance,'Click Position');assert.equal(payloads[0].task.goal.objective,'Complete the logo');
+ task.error='Another failure';await planner.recover(task,{events:[]},[],new AbortController().signal);assert.equal(payloads[1].task.trainerGuidance,undefined);
+});
 
 test('a learned step cannot immediately delegate the same work again',()=>{
  const nested={entry:'observe',nodes:[{id:'observe',kind:'observe',next:'gap'},{id:'gap',kind:'learn',next:'done'},{id:'done',kind:'return'}]};assert.throws(()=>validateLearnExpansion(nested),/deferred itself/);
@@ -10,6 +17,21 @@ test('a learned step cannot immediately delegate the same work again',()=>{
 test('planning removes repeated accessibility boilerplate without changing stored evidence',()=>{
  const original={snapshot:'- generic\n- tab "Elements"\n- InlineTextBox "Elements"\n- searchbox "Search elements"',text:'Canva editor',nested:{imageDataUrl:'data:image/png;base64,AA=='}};const result=compactPlanningEvidence(original);
  assert.match(result.snapshot,/tab "Elements"/);assert.match(result.snapshot,/searchbox "Search elements"/);assert.doesNotMatch(result.snapshot,/InlineTextBox|^- generic$/m);assert.match(original.snapshot,/InlineTextBox/);assert.equal(result.nested.imageDataUrl,original.nested.imageDataUrl);
+});
+test('training planning keeps user guidance and recent hints without duplicating old stroke points',()=>{
+ const points=Array.from({length:37},(_,i)=>({x:i,y:i})),context={training:{lessonId:'lesson-09'},guidance:['old hint','keep this user choice',...Array.from({length:5},(_,i)=>'hint '+i)],guidanceSources:['trainer','user',...Array(5).fill('trainer')],completedEffects:[{id:'stroke',tool:'browser.pointer',args:{action:'stroke',points}},{id:'fill',tool:'browser.act',args:{action:'fill',value:'Meta'}}]},before=JSON.stringify(context),result=compactTrainingPlanningContext(context);
+ assert.deepEqual(result.guidance,['keep this user choice','hint 1','hint 2','hint 3','hint 4']);assert.equal(result.omittedTrainerHints,2);assert.equal(result.completedEffects[0].args.pointCount,37);assert.equal(result.completedEffects[0].args.points,undefined);assert.equal(result.completedEffects[1].args.value,'Meta');assert.equal(JSON.stringify(context),before);assert.ok(JSON.stringify(result).length<before.length);assert.equal(compactTrainingPlanningContext({guidance:['ordinary']} ).guidance[0],'ordinary');
+});
+test('model payload keeps the reference and newest distinct images with accurate labels',()=>{
+ const ref='data:ref',old='data:old',middle='data:middle',recent='data:recent',payload={referenceImage:{imageDataUrl:ref},frames:[{imageDataUrl:old},{imageDataUrl:middle},{imageDataUrl:recent},{imageDataUrl:recent}]},result=prepareModelPayload(payload);
+ assert.deepEqual(result.images,[ref,middle,recent]);assert.equal(result.data.referenceImage.imageDataUrl,'image 1');assert.equal(result.data.frames[0].imageDataUrl,'image omitted due to capture limit');assert.equal(result.data.frames[2].imageDataUrl,'image 3');assert.equal(result.data.frames[3].imageDataUrl,'image 3');assert.deepEqual(prepareModelPayload(payload,1).images,[ref]);assert.deepEqual(prepareModelPayload(payload,0).images,[]);
+});
+test('planner procedure summaries preserve callable ports without sending full graph arguments',()=>{
+ const p={id:'p',version:2,title:'t',description:'d',status:'verified',entry:'a',entryPoints:[],inputs:[{name:'target',type:'string',description:'target'}],outputs:[],nodes:[{id:'a',kind:'action',label:'Click',tool:'browser.act',args:{value:'private-long-value'}}]},summary=summarizePlanningProcedure(p);assert.equal(summary.id,'p');assert.deepEqual(summary.inputs,p.inputs);assert.equal(summary.steps[0].tool,'browser.act');assert.equal(JSON.stringify(summary).includes('private-long-value'),false);
+});
+test('continuation planning sends its current frames only once',async()=>{
+ const graph={id:'candidate',version:1,title:'Observe',description:'Observe',inputs:[],outputs:[],entry:'done',nodes:[{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]},planner=new MetaPlanner(async(_system,payload)=>{assert.deepEqual(payload.frames,[]);assert.equal(payload.context.checkpoint[0].procedure,'Current');assert.equal(payload.context.checkpoint[0].locals.fresh,'yes');return {procedure:graph,inputs:{}}},{call:async()=>[]});
+ await planner.plan({id:'t',request:'continue',context:{checkpoint:[{procedure:'Old'}]},frames:[{procedure:{title:'Current'},nodeId:'next',inputs:{},locals:{fresh:'yes'},evidence:{}}],error:null,pendingAction:null},[],[],new AbortController().signal,'Continue');
 });
 
 test('planner records task-linked validation attempts without logging task content',async()=>{
@@ -33,6 +55,10 @@ test('invalid graph telemetry reports a fixed reason without its private node id
  await planner.plan({id:'task-graph',request:'private request',context:{},frames:[],error:null,pendingAction:null},[],[],new AbortController().signal);
  assert.equal(events[0].data.phase,'graph');assert.equal(events[0].data.category,'dangling_edge');assert.equal(events[1].data.ok,true);
  assert.doesNotMatch(JSON.stringify(events),/private/);
+});
+test('unbound planning data is classified without exposing its name',async()=>{
+ const events=[];let calls=0;const store={call:async(op,a)=>{if(op==='event')events.push(a);return []}},planner=new MetaPlanner(async()=>({procedure:{id:'p',version:1,title:'Test',description:'Test',inputs:[],outputs:[],entry:'read',nodes:[{id:'read',kind:'observe',label:'Read',tool:'test.observe',args:{},output:'page',next:'check'},{id:'check',kind:'verify',label:'Check',condition:{ref:++calls===1?'locals.privateValue.ready':'locals.page.ready',op:'equals',value:true},message:'Missing',next:'done'},{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]},inputs:{}}),store);
+ await planner.plan({id:'task',request:'private request',context:{},frames:[],error:null,pendingAction:null},[],[{name:'test.observe',effect:'read',inputSchema:{required:[]}}],new AbortController().signal);assert.equal(events[0].data.category,'unbound_local');assert.doesNotMatch(JSON.stringify(events),/privateValue|private request/);
 });
 test('model output cannot assign fixture provenance to a live proposal',async()=>{
  const graph={id:'candidate',version:1,title:'Navigate',description:'Observe',trainingEnvironment:'fixture',inputs:[],outputs:[],entry:'done',nodes:[{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]},planner=new MetaPlanner(async()=>({procedure:graph,inputs:{}}),{call:async()=>[]});

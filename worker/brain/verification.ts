@@ -2,6 +2,24 @@ import {Task,Frame,GraphNode,bind,readRef,testPredicate} from './graph';
 import path from 'node:path';
 import {canonical} from './contracts';
 
+/** Image metadata proves a capture happened, not what the image contains. */
+export const isCaptureObservation=(tool:string)=>tool==='browser.capture'||tool==='screen.capture';
+export function captureCannotProveOutcome(source:any,node:any,outcome:any){
+ return source?.kind==='observe'&&isCaptureObservation(source.tool)&&((node.effects||[]).length>0||!!outcome&&!outcome.check);
+}
+
+/** The logo's unstructured visual outcomes require its independent review. */
+export function needsIndependentLogoReview(task:Task,outcome:any){
+ const training=task.context?.training,criteria=training?.criteria;return training?.environment==='live'&&training.lessonId==='lesson-09'&&training.canvaEditing?.exercise==='logo'&&!!training.canvaEditing?.reference?.sha256&&Array.isArray(criteria)&&criteria.length===3&&['logo-native','logo-reference','logo-visible'].every(id=>criteria.includes(id))&&outcome?.kind==='information'&&!outcome.check;
+}
+export function unassessedLogoOutcomes(task:Task){return (task.outcomes||[]).filter(e=>needsIndependentLogoReview(task,task.intent?.goal?.outcomes.find(o=>o.id===e.outcomeId))&&!(e as any).assessmentId);}
+
+/** Find old outcome records that relied only on screenshot metadata. */
+export function unsupportedCaptureOutcomes(task:Task){
+ const frames=[...(task.frames||[]),...(task.context?.completedGraphs||[])];
+ return (task.outcomes||[]).filter(e=>{const frame=frames.find((f:Frame)=>f.id===e.frameId),node=frame?.procedure.nodes.find((n:GraphNode)=>n.id===e.nodeId),source=frame?.procedure.nodes.find((n:GraphNode)=>n.id===e.observationNode),outcome=task.intent?.goal?.outcomes.find(o=>o.id===e.outcomeId);return !!node&&captureCannotProveOutcome(source,node,outcome);});
+}
+
 /** A current URL can establish navigation, but never a content or account goal. */
 export function sameObservedUrl(expected:unknown,observation:any){
  if(typeof expected!=='string'||typeof observation?.url!=='string'||observation.securityChallenge===true)return false;
@@ -9,6 +27,12 @@ export function sameObservedUrl(expected:unknown,observation:any){
 }
 export function observedNavigationEffects(task:Task,frameId:string,step:number,observation:any){
  return (task.context.unverified||[]).filter((effect:any)=>effect&&effect.frameId===frameId&&effect.step<step&&['browser.open','browser.navigate'].includes(effect.tool)&&sameObservedUrl(effect.args?.url,observation)).map((effect:any)=>effect.id);
+}
+
+/** Confirm an explicit tab selection against the currently observed profile and tab. */
+export function observedTabSelectionEffects(task:Task,frameId:string,step:number,observation:any){
+ if(observation?.securityChallenge===true||!Number.isSafeInteger(observation?.tabId)||typeof observation?.profileId!=='string')return [];
+ return (task.context.unverified||[]).filter((effect:any)=>{const profile=effect?.args?.profileId||task.context.resolvedBrowserProfileId;return effect&&effect.frameId===frameId&&effect.step<step&&effect.tool==='browser.select'&&Number.isSafeInteger(effect.args?.tabId)&&effect.args.tabId===observation.tabId&&typeof profile==='string'&&profile===observation.profileId;}).map((effect:any)=>effect.id);
 }
 
 /** Reconcile the specific guarded Canva creation only against a unique new editor tab. */
@@ -42,7 +66,7 @@ export function verifyOutcome(task:Task,frame:Frame,node:Extract<GraphNode,{kind
   if(effect.tool.startsWith('files.')&&(!source.tool.startsWith('files.')||source.tool==='files.list'))throw new Error('File effects need independent file inspection');
   if(effect.tool==='files.create'&&(observation.path?.toLowerCase()!==effect.args.path?.toLowerCase()||observation.exists!==true||!observation.isFile))throw new Error('File evidence does not establish creation at the requested target');
   if(effect.tool==='browser.mediaControl'&&source.tool!=='browser.media')throw new Error('Media control requires fresh playback evidence');
-  if(effect.tool.startsWith('browser.')&&(!source.tool.startsWith('browser.')||['browser.act','browser.run','browser.pointer'].includes(effect.tool)&&!['browser.observe','browser.element','browser.media'].includes(source.tool)))throw new Error('Browser effect requires current page evidence');
+  if(effect.tool.startsWith('browser.')&&(!source.tool.startsWith('browser.')||['browser.act','browser.run','browser.pointer'].includes(effect.tool)&&!['browser.observe','browser.element','browser.selection','browser.media'].includes(source.tool)))throw new Error('Browser effect requires current page evidence');
  }
  const goal=task.intent?.goal;
  const fileTargetMatches=(o:any)=>{
@@ -57,6 +81,7 @@ export function verifyOutcome(task:Task,frame:Frame,node:Extract<GraphNode,{kind
  const localMatches=!node.outcomeId&&frame.procedure.contract?.scope==='local'?(goal?.outcomes.filter(matches)||[]):[];
  const outcome=goal?.outcomes.find(o=>o.id===node.outcomeId)||(localMatches.length===1?localMatches[0]:undefined);
  if(goal&&node.outcomeId&&!outcome)throw new Error('Verification refers to an unknown required outcome');
+ if(captureCannotProveOutcome(source,node,outcome)||isCaptureObservation(source.tool)&&matched.length)throw new Error('Screenshot metadata cannot establish a visual outcome or verify an action.');
  // A fresh scalar observation may also establish an internal precondition
  // (for example, that a destination is absent before creating a file). It is
  // recorded as such and cannot satisfy a user outcome or clear an effect.
@@ -76,5 +101,6 @@ export function verifyOutcome(task:Task,frame:Frame,node:Extract<GraphNode,{kind
   if(!outcome.target||typeof observation.path!=='string')throw new Error('File state evidence needs the requested target path');
   if(!fileTargetMatches(outcome))throw new Error('File state observation is not the requested target');
  }
- return {outcomeId:outcome?.id||node.id,matchedGoal:!!outcome,frameId:frame.id!,nodeId:node.id,observationNode:source.id,step:task.steps,description:outcome?.description||node.message,effectIds:matched.map(e=>e.id)};
+ const deferred=needsIndependentLogoReview(task,outcome);
+ return {outcomeId:outcome?.id||node.id,matchedGoal:!!outcome&&!deferred,...(deferred?{deferredVisualReview:true}:{}),frameId:frame.id!,nodeId:node.id,observationNode:source.id,step:task.steps,description:outcome?.description||node.message,effectIds:matched.map(e=>e.id)};
 }

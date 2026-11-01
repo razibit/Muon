@@ -3,7 +3,7 @@ import {spawn,ChildProcessWithoutNullStreams} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import WebSocket from 'ws';
 import {parseEndPhrase} from './voice';
 import {Store} from './brain/store';
@@ -12,8 +12,8 @@ import {MetaPlanner,metaTransport,Planner} from './brain/model';
 import {Runtime} from './brain/runtime';
 import {Tools} from './brain/tools';
 import {installBrowserHost} from './brain/browser-bridge';
-import {trainingBrowserTabs} from './brain/training-browser';
-import {canvaSelectionGeometry} from './brain/training-evaluate';
+import {trainingBrowserTabs,resolveTrainingCanvaTab} from './brain/training-browser';
+import {canvaSelectionGeometry,canvaZoom} from './brain/training-evaluate';
 import {validateGraph,parseQuestionAnswer} from './brain/graph';
 import type {Question} from './brain/graph';
 import {spokenQuestion,spokenResult,splitSpeech} from './speech';
@@ -208,19 +208,38 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'trainingSubmit':{
   const text=String(a.text||'').trim(),lessonId=String(a.lessonId||'');
   if(!text||text.length>10000||!/^lesson-(0[1-9]|10)$/.test(lessonId)||!Array.isArray(a.criteria)||!a.criteria.length||a.criteria.length>30||a.criteria.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>120)||new Set(a.criteria).size!==a.criteria.length||!['live','fixture'].includes(a.environment))throw new Error('Training requires a lesson, task, environment, and distinct frozen criteria');
-  let trainingDocument:string|undefined,trainingFolder:string|undefined,fileCriteria:{source:string;destination:string;text:string}|undefined,layoutWindows:{id:string;handle:number;pid:number;title:string;bounds:number[]}[]|undefined,visualFixture:{handle:number;pid:number;title:string;receiptPath:string}|undefined,fixtureUrl:string|undefined,fixtureMessage:string|undefined,fixtureReceipt:string|undefined,canvaCreation:{profileId:string;homeTabId:number;baselineTabIds:number[]}|undefined,canvaEditing:{profileId:string;tabId:number;designUrl:string;creationTaskId:string;resizeMoveBaseline?:{x:number;y:number;width:number;height:number;centerX:number;centerY:number;viewportWidth:number;viewportHeight:number}}|undefined;
-  if(lessonId==='lesson-08'&&a.environment==='live'&&a.canvaEditing){
+  let trainingDocument:string|undefined,trainingFolder:string|undefined,fileCriteria:{source:string;destination:string;text:string}|undefined,layoutWindows:{id:string;handle:number;pid:number;title:string;bounds:number[]}[]|undefined,visualFixture:{handle:number;pid:number;title:string;receiptPath:string}|undefined,fixtureUrl:string|undefined,fixtureMessage:string|undefined,fixtureReceipt:string|undefined,canvaCreation:{profileId:string;homeTabId:number;baselineTabIds:number[]}|undefined,canvaEditing:{profileId:string;tabId:number;designUrl:string;creationTaskId:string;exercise?:string;referenceTaskId?:string;parentTaskId?:string;baselineEvidenceId?:string;rebind?:any;reference?:{url:string;file:string;sha256:string;rubric:string[]};resizeMoveBaseline?:{x:number;y:number;width:number;height:number;centerX:number;centerY:number;viewportWidth:number;viewportHeight:number;zoom:string}}|undefined;
+  if(lessonId==='lesson-09'&&a.environment==='live'&&a.canvaEditing?.exercise==='select-stroke'){
+   const parent=await brain.get(String(a.canvaEditing.parentTaskId||'')),editing=parent?.context.training?.canvaEditing,baseline=parent?await store.call<any>('trainingEvidenceGet',{id:String(a.canvaEditing.baselineEvidenceId||''),taskId:parent.id}):null;
+   if(!parent||parent.status!=='paused'||parent.pendingAction||parent.context.training?.lessonId!=='lesson-09'||editing?.exercise!=='logo'||!parent.context.completedEffects?.some((e:any)=>e.tool==='browser.pointer'&&e.args?.action==='stroke')||baseline?.tool!=='browser.capture'||baseline.content?.url!==editing.designUrl||baseline.content?.tabId!==editing.tabId||!text.includes(editing.designUrl)||!/\bselect\b/i.test(text)||!/\bstroke\b/i.test(text)||JSON.stringify([...a.criteria].sort())!==JSON.stringify(['selection-bounds','selection-visible']))throw new Error('Selecting a stroke requires a paused logo lesson and its independently inspected drawing.');
+   const binding=await resolveTrainingCanvaTab(tools.browser,editing,AbortSignal.timeout(10000));if(binding.tabId!==editing.tabId||a.canvaEditing.tabId!==binding.tabId)throw new Error('Reidentify the original training editor before selecting its stroke.');
+   canvaEditing={profileId:editing.profileId,tabId:editing.tabId,designUrl:editing.designUrl,creationTaskId:editing.creationTaskId,exercise:'select-stroke',parentTaskId:parent.id,baselineEvidenceId:baseline.id,...(editing.rebind?{rebind:editing.rebind}:{})};
+  }else if(['lesson-08','lesson-09'].includes(lessonId)&&a.environment==='live'&&a.canvaEditing){
    const source=await brain.get(String(a.canvaEditing.creationTaskId||'')),c=source?.context.training?.canvaCreation,tabId=a.canvaEditing.tabId,bridge=tools.browser.bridge;
-   const exercise=a.canvaEditing.exercise,expectedCriteria=exercise==='resize-move'?['heart-color','heart-visible','selection-bottom-right','selection-top-left']:['heart-visible'];
-   if(!source||!c||!bridge||source.pendingAction||!Number.isSafeInteger(tabId)||!Array.isArray(c.baselineTabIds)||c.baselineTabIds.includes(tabId)||!source.context.completedEffects?.some((e:any)=>e.tool==='browser.act'&&e.args?.action==='click'&&e.args?.role==='link'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)')||JSON.stringify([...a.criteria].sort())!==JSON.stringify(expectedCriteria))throw new Error('The heart lesson needs a uniquely created training whiteboard and its frozen criteria.');
+   const exercise=a.canvaEditing.exercise,expectedCriteria=lessonId==='lesson-09'?['logo-native','logo-reference','logo-visible']:exercise==='resize-move'?['heart-color','heart-visible','selection-bottom-right','selection-top-left']:exercise==='persistence'?['heart-visible','persisted-heart']:['heart-visible'];
+   if(lessonId==='lesson-09'&&exercise!=='logo')throw new Error('The logo lesson requires its frozen reference exercise.');
+   if(!source||!c||!bridge||source.pendingAction||!Number.isSafeInteger(tabId)||!Array.isArray(c.baselineTabIds)||c.baselineTabIds.includes(tabId)||!source.context.completedEffects?.some((e:any)=>e.tool==='browser.act'&&e.args?.action==='click'&&e.args?.role==='link'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)')||JSON.stringify([...a.criteria].sort())!==JSON.stringify(expectedCriteria))throw new Error('The drawing lesson needs a uniquely created training whiteboard and its frozen criteria.');
    const tabs=await bridge.request(c.profileId,'tabs',{},AbortSignal.timeout(10000));const newcomers=tabs.filter((t:any)=>{try{const u=new URL(t.url);return !c.baselineTabIds.includes(t.id)&&u.origin==='https://www.canva.com'&&/^\/design\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/edit\/?$/.test(u.pathname);}catch{return false;}});
    if(newcomers.length!==1||newcomers[0].id!==tabId||!text.includes(newcomers[0].url))throw new Error('The training editor is missing, ambiguous, or not named in the task.');
    canvaEditing={profileId:c.profileId,tabId,designUrl:newcomers[0].url,creationTaskId:source.id};
+   if(lessonId==='lesson-09'){
+    const ref=a.canvaEditing.reference||{},url='https://www.meta.com/brand/resources/meta/company-brand/',base=fs.realpathSync(path.join(root,'user-data','training-references')),file=fs.realpathSync(String(ref.file||'')),relative=path.relative(base,file);
+    if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)||!fs.statSync(file).isFile()||fs.statSync(file).size>2000000)throw new Error('The reference must be a small file in the training reference folder.');
+    const bytes=fs.readFileSync(file),sha256=createHash('sha256').update(bytes).digest('hex');
+    if(bytes[0]!==0xff||bytes[1]!==0xd8||ref.url!==url||ref.sha256!==sha256||!text.includes(url)||!/\bsymbol\b/i.test(text)||!/\bwordmark\b/i.test(text))throw new Error('The logo lesson needs the pinned official JPEG, its digest, and the symbol and wordmark requirements.');
+    canvaEditing.exercise='logo';canvaEditing.reference={url,file,sha256,rubric:['blue continuous symbol with matching curves and proportions','dark Meta wordmark matching the reference lettering','matching relative scale and spacing','no unintended marks','native drawing rather than an uploaded finished image']};
+   }
+   if(exercise==='persistence'){
+    const reference=await brain.get(String(a.canvaEditing.referenceTaskId||'')),assessments=reference?await store.call<any[]>('trainingAssessments',{taskId:reference.id}):[];
+    if(!reference||reference.status!=='completed'||reference.context.training?.canvaEditing?.designUrl!==canvaEditing.designUrl||!assessments.some(a=>a.passed===true)||!/\b(?:reload|reopen)\b/i.test(text))throw new Error('The persistence exercise needs an assessed drawing in the same training editor.');
+    canvaEditing.exercise='persistence';canvaEditing.referenceTaskId=reference.id;
+   }
    if(exercise==='resize-move'){
     if(!/\b(?:smaller|shrink)\b/i.test(text)||!/\bright\b/i.test(text)||!text.includes('40')||!text.includes('10%'))throw new Error('Specify the frozen smaller and rightward movement criteria in the task.');
     const signal=AbortSignal.timeout(15000),page=await bridge.request(c.profileId,'observe',{tabId},signal),top=await bridge.request(c.profileId,'element',{tabId,role:'button',name:'Resize selection from top left corner'},signal),bottom=await bridge.request(c.profileId,'element',{tabId,role:'button',name:'Resize selection from bottom right corner'},signal),shot=await bridge.request(c.profileId,'capture',{tabId},signal),geometry=canvaSelectionGeometry(top,bottom);
     if(page.url!==canvaEditing.designUrl||shot.url!==page.url||!geometry||!Number.isFinite(shot.width)||!Number.isFinite(shot.height)||!/^\s*- image "(?:Bright red|Vivid red), Heart"$/m.test(String(page.snapshot||'')))throw new Error('Select the red training heart and inspect its unchanged editor before starting.');
-    canvaEditing.resizeMoveBaseline={...geometry,viewportWidth:shot.width,viewportHeight:shot.height};
+    const zoom=canvaZoom(page);if(!zoom)throw new Error('The training whiteboard zoom is unavailable; inspect it before starting.');
+    canvaEditing.resizeMoveBaseline={...geometry,viewportWidth:shot.width,viewportHeight:shot.height,zoom};
    }
   }else if(lessonId==='lesson-08'&&a.environment==='live'){
    const requested=a.canvaCreation,profileId=String(requested?.profileId||''),homeTabId=requested?.homeTabId;
@@ -280,16 +299,19 @@ async function dispatch(op:string,a:any={}){switch(op){
    const actual=await nativeCall('windows') as any[];if(!actual.some(w=>w.handle===v.handle&&w.pid===v.pid&&w.title===v.title))throw new Error('The visual training window changed; inspect it again.');
    visualFixture={handle:v.handle,pid:v.pid,title:v.title,receiptPath:receipt};
   }
-  const browser=await store.call('config',{key:'browser'}),training={runId:randomUUID(),lessonId,criteria:a.criteria,environment:a.environment,startedAt:new Date().toISOString(),...(trainingDocument?{trainingDocument}:{}),...(trainingFolder?{trainingFolder}:{}),...(fileCriteria?{fileCriteria}:{}),...(layoutWindows?{layoutWindows}:{}),...(visualFixture?{visualFixture}:{}),...(fixtureUrl?{fixtureUrl,fixtureMessage,fixtureReceipt}:{}),...(canvaCreation?{canvaCreation}:{}),...(canvaEditing?{canvaEditing}:{})};
+  const browser=await store.call('config',{key:'browser'}),training={runId:randomUUID(),lessonId,criteria:a.criteria,environment:a.environment,startedAt:new Date().toISOString(),...(canvaEditing?.exercise==='select-stroke'?{assistanceLevel:'guided'}:{}),...(trainingDocument?{trainingDocument}:{}),...(trainingFolder?{trainingFolder}:{}),...(fileCriteria?{fileCriteria}:{}),...(layoutWindows?{layoutWindows}:{}),...(visualFixture?{visualFixture}:{}),...(fixtureUrl?{fixtureUrl,fixtureMessage,fixtureReceipt}:{}),...(canvaCreation?{canvaCreation}:{}),...(canvaEditing?{canvaEditing}:{})};
   return (await brain.message(text,{browser,__training:training})).task||null;
  }
  case 'trainingAnswer':{const t=await brain.get(String(a.taskId||''));if(!t?.context.training)throw new Error('Not a training task');return brain.answer(a.taskId,a.questionId,a.value,'trainer');}
  case 'trainingGuidance':{if(!brain.current?.context.training)throw new Error('Not an active training task');return brain.message(String(a.text||''),{__trainerGuidance:true});}
  case 'trainingRetryResource':return brain.retryTrainingResource(String(a.taskId||''));
- case 'trainingInspect':{await brain.wait();const task=brain.current,allowed=['browser.observe','browser.element','browser.media','browser.capture','windows.inspect','windows.readControl','windows.monitors','screen.capture','files.inspect'];if(!task||task.id!==a.taskId||!['paused','evaluating'].includes(task.status)||!task.context.training||!allowed.includes(a.tool))throw new Error('Independent inspection requires the current paused or evaluating training task and a read-only tool');const signal=AbortSignal.timeout(30000);const result=await tools.run(a.tool,a.args||{},{taskId:task.id,signal,source:'agent',facts:{context:task.context,pendingAction:task.pendingAction},userAnswers:{},request:task.request,runId:task.context.training.runId,lessonId:task.context.training.lessonId},true);const id=randomUUID(),created=new Date().toISOString();await store.call('trainingEvidence',{id,taskId:task.id,created,tool:a.tool,content:JSON.parse(JSON.stringify(result,(key,value)=>key==='imageDataUrl'?undefined:value))});return {id,created,tool:a.tool,result};}
+ case 'trainingInspect':{await brain.wait();const task=brain.current,allowed=['browser.observe','browser.element','browser.selection','browser.media','browser.capture','windows.inspect','windows.readControl','windows.monitors','screen.capture','files.inspect'];if(!task||task.id!==a.taskId||!['paused','evaluating'].includes(task.status)||!task.context.training||!allowed.includes(a.tool))throw new Error('Independent inspection requires the current paused or evaluating training task and a read-only tool');const signal=AbortSignal.timeout(30000);const result=await tools.run(a.tool,a.args||{},{taskId:task.id,signal,source:'agent',facts:{context:task.context,pendingAction:task.pendingAction},userAnswers:{},request:task.request,runId:task.context.training.runId,lessonId:task.context.training.lessonId},true);const id=randomUUID(),created=new Date().toISOString();await store.call('trainingEvidence',{id,taskId:task.id,created,tool:a.tool,content:JSON.parse(JSON.stringify(result,(key,value)=>key==='imageDataUrl'?undefined:value))});return {id,created,tool:a.tool,result};}
  case 'trainingBrowserTabs':return trainingBrowserTabs(tools.browser,String(a.origin||''),a.includeSubdomains===true);
+ case 'trainingRebindCanva':{await brain.wait();const task=brain.current;if(!task||task.id!==a.taskId||task.status!=='paused'||task.pendingAction||!task.context.training?.canvaEditing)throw new Error('A paused Canva training task without an uncertain action is required.');const binding=await resolveTrainingCanvaTab(tools.browser,task.context.training.canvaEditing,AbortSignal.timeout(10000));return brain.rebindTrainingCanva(task.id,binding);}
  case 'trainingAssess':return brain.assessTraining(String(a.taskId||''),a.checks);
  case 'trainingExtract':return brain.extractCompletedTraining(String(a.taskId||''));
+ case 'trainingAudit':return brain.auditRecoveredTraining(String(a.taskId||''));
+ case 'trainingAuditVisual':return brain.auditVisualSelectionTraining(String(a.taskId||''));
  case 'trainingEvents':return store.call('eventsPage',{taskId:String(a.taskId||''),after:a.after,limit:a.limit});
  case 'trainingAssessments':return store.call('trainingAssessments',{taskId:String(a.taskId||'')});
  case 'recordUiTiming':{if(!['previewPaintMs','graphPaintMs'].includes(a.metric)||typeof a.taskId!=='string'||!Number.isFinite(a.latencyMs)||a.latencyMs<0||a.latencyMs>86400000)throw new Error('Invalid UI timing');if(!await brain.get(a.taskId))throw new Error('Task not found');await store.call('event',{taskId:a.taskId,kind:'timing.ui',data:{metric:a.metric,latencyMs:Math.round(a.latencyMs),from:'task-created',scope:'tasks-view'}});return true;}

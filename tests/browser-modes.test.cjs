@@ -12,7 +12,14 @@ const {
 
 async function localPage(t) {
   const server = http.createServer((_, res) => res.end('<h1>Muon mode check</h1><label>Search<input aria-label="Search" value="initial"></label><button disabled>Unavailable</button>'));
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  // Windows may allocate an ephemeral port that Chromium blocks (for example
+  // 1723). Keep the local fixture in the normal high-port range instead.
+  const {randomInt}=require('node:crypto');let listening=false;
+  for(let attempt=0;attempt<30&&!listening;attempt++){
+    try{await new Promise((resolve,reject)=>{const onError=error=>reject(error);server.once('error',onError);server.listen(randomInt(49152,65536),'127.0.0.1',()=>{server.removeListener('error',onError);resolve();});});listening=true;}
+    catch(error){if(!['EADDRINUSE','EACCES'].includes(error.code))throw error;}
+  }
+  if(!listening)throw new Error('Could not allocate a high port for the browser fixture.');
   t.after(() => new Promise(r => server.close(r)));
   return `http://127.0.0.1:${server.address().port}/`;
 }
@@ -83,6 +90,7 @@ test('cdp mode attaches to a debuggable browser and closing Muon leaves it runni
   assert.ok(up, 'test Chrome must expose its debugging endpoint');
 
   const adapter = new BrowserAdapter();
+  t.after(() => adapter.close().catch(() => {}));
   const connected = await adapter.connect('', 'chrome', AbortSignal.timeout(60000), { mode: 'cdp', cdpEndpoint: endpoint });
   assert.equal(connected.connected, true);
   assert.match(connected.session, /^cdp:/);

@@ -104,6 +104,25 @@ const ops:Record<string,(a:any)=>any>={
  candidates:a=>(a.keys as string[]).slice(0,8).flatMap(key=>{const separator=key.lastIndexOf('@'),row=get('SELECT content FROM procedures WHERE id=? AND version=?',key.slice(0,separator),Number(key.slice(separator+1)));return row?[JSON.parse(row.content)]:[];}),
  saveProcedure:a=>transaction(()=>{const p=a.procedure;run('INSERT INTO procedures(id,version,title,description,status,content) VALUES(?,?,?,?,?,?)',p.id,p.version,p.title,p.description,p.status,JSON.stringify(p));run('INSERT INTO procedure_search(key,text) VALUES(?,?)',`${p.id}@${p.version}`,p.title+' '+p.description);run('INSERT OR IGNORE INTO pending_vectors(key) VALUES(?)',`${p.id}@${p.version}`);event(a.taskId||null,'graph.revision',{id:p.id,version:p.version,evidence:a.evidence||[]});return p;}),
  promote:a=>transaction(()=>{const row=get('SELECT content FROM procedures WHERE id=? AND version=?',a.id,a.version);if(!row)return null;const p=JSON.parse(row.content);if(p.trainingEnvironment==='fixture')throw new Error('Fixture training cannot establish a live verified procedure');p.status='verified';run('UPDATE procedures SET status=?,content=?,successes=successes+1 WHERE id=? AND version=?','verified',JSON.stringify(p),a.id,a.version);event(a.taskId,'graph.verified',{id:a.id,version:a.version});return p;}),
+ quarantineRecoveredTraining:a=>transaction(()=>{
+  const quarantined:any[]=[],preserved:any[]=[];
+  for(const item of [...(a.procedures||[])].reverse()){const row=get('SELECT status,content,successes FROM procedures WHERE id=? AND version=?',item.id,item.version);if(!row||row.status!=='verified')continue;
+   const events=all("SELECT task_id FROM events WHERE kind='graph.verified' AND json_extract(content,'$.id')=? AND json_extract(content,'$.version')=?",item.id,item.version);
+   const bound=get('SELECT 1 AS present FROM bindings WHERE procedure_id=? AND version=? LIMIT 1',item.id,item.version),referenced=get("SELECT 1 AS present FROM procedures AS parent, json_each(parent.content,'$.nodes') AS node WHERE parent.status='verified' AND json_extract(node.value,'$.kind')='call' AND json_extract(node.value,'$.procedureId')=? AND json_extract(node.value,'$.version')=? LIMIT 1",item.id,item.version);
+   if(!events.some(e=>e.task_id===a.taskId)||events.some(e=>e.task_id!==a.taskId)||bound||referenced){preserved.push(item);continue;}
+   const p=JSON.parse(row.content);p.status='candidate';run('UPDATE procedures SET status=?,content=?,successes=? WHERE id=? AND version=?','candidate',JSON.stringify(p),Math.max(0,row.successes-1),item.id,item.version);event(a.taskId,'training.procedure-quarantined',{id:item.id,version:item.version,reason:'A recovered task assessment does not independently validate every intermediate graph.'});quarantined.push(item);
+  }return {quarantined,preserved};
+ }),
+ quarantineVisualSelection:a=>transaction(()=>{
+  const quarantined:any[]=[],preserved:any[]=[];
+  for(const item of [...(a.procedures||[])].reverse()){const row=get('SELECT status,content,successes FROM procedures WHERE id=? AND version=?',item.id,item.version);if(!row||row.status!=='verified')continue;
+   const events=all("SELECT task_id FROM events WHERE kind='graph.verified' AND json_extract(content,'$.id')=? AND json_extract(content,'$.version')=?",item.id,item.version),bindings=all('SELECT request FROM bindings WHERE procedure_id=? AND version=?',item.id,item.version),referenced=get("SELECT 1 AS present FROM procedures AS parent, json_each(parent.content,'$.nodes') AS node WHERE parent.status='verified' AND json_extract(node.value,'$.kind')='call' AND json_extract(node.value,'$.procedureId')=? AND json_extract(node.value,'$.version')=? LIMIT 1",item.id,item.version),owned=a.ownedBinding;
+   const own=owned&&owned.procedureId===item.id&&owned.version===item.version&&typeof owned.request==='string'?owned.request:null;
+   if(!events.some(e=>e.task_id===a.taskId)||events.some(e=>e.task_id!==a.taskId)||referenced||bindings.some(b=>b.request!==own)){preserved.push(item);continue;}
+   if(own)run('DELETE FROM bindings WHERE request=? AND procedure_id=? AND version=?',own,item.id,item.version);
+   const p=JSON.parse(row.content);p.status='candidate';run('UPDATE procedures SET status=?,content=?,successes=? WHERE id=? AND version=?','candidate',JSON.stringify(p),Math.max(0,row.successes-1),item.id,item.version);event(a.taskId,'training.procedure-quarantined',{id:item.id,version:item.version,reason:'A guided coordinate selection does not establish safe replay after the viewport or target changes.'});quarantined.push(item);
+  }return {quarantined,preserved};
+ }),
  search:a=>{const words=String(a.query).match(/[\p{L}\p{N}_-]+/gu)||[];if(!words.length)return [];return all('SELECT key FROM procedure_search WHERE procedure_search MATCH ? ORDER BY rank,rowid DESC LIMIT 30',words.slice(0,30).map(w=>'"'+w+'"').join(' OR ')).map(r=>r.key);},
  vectors:()=>all('SELECT * FROM vectors').map(r=>({...r,vector:JSON.parse(r.vector)})),
  pendingVectors:()=>all('SELECT key FROM pending_vectors ORDER BY rowid LIMIT 100').map(r=>r.key),

@@ -1,6 +1,6 @@
 import net from 'node:net';
 
-const operations=new Set(['trainingState','trainingHealth','trainingSubmit','trainingAnswer','trainingGuidance','trainingRetryResource','trainingInspect','trainingBrowserTabs','trainingAssess','trainingExtract','trainingEvents','trainingAssessments','trainingQuit','getTask','getGraphSlice','pauseTask','resumeTask','cancelTask','browserBridgeStatus']);
+const operations=new Set(['trainingState','trainingHealth','trainingSubmit','trainingAnswer','trainingGuidance','trainingRetryResource','trainingInspect','trainingBrowserTabs','trainingRebindCanva','trainingAssess','trainingExtract','trainingAudit','trainingAuditVisual','trainingEvents','trainingAssessments','trainingQuit','getTask','getGraphSlice','pauseTask','resumeTask','cancelTask','browserBridgeStatus']);
 export function trainerPipeName(){return process.platform==='win32'?`\\\\.\\pipe\\muon-trainer-${String(process.env.USERNAME||'user').replace(/[^a-z0-9_-]/gi,'_')}`:`/tmp/muon-trainer-${process.getuid?.()||0}.sock`;}
 
 /** An explicitly enabled, local-only adapter to the already-running main process. */

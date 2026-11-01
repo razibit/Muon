@@ -6,7 +6,7 @@ const {Store}=require('../dist/worker/brain/store.cjs');
 const {Runtime}=require('../dist/worker/brain/runtime.cjs');
 const {MetaPlanner}=require('../dist/worker/brain/model.cjs');
 const {validateGraph}=require('../dist/worker/brain/graph.cjs');
-const {verifyOutcome}=require('../dist/worker/brain/verification.cjs');
+const {verifyOutcome,unsupportedCaptureOutcomes}=require('../dist/worker/brain/verification.cjs');
 const {failureFingerprint,stableEvidence,digest}=require('../dist/worker/brain/contracts.cjs');
 const done={id:'done',kind:'return',label:'Done',values:{},summary:'An untrusted static success claim'};
 const graph=nodes=>validateGraph({id:randomUUID(),version:1,title:'Test procedure',description:'Controlled test procedure',entry:nodes[0].id,inputs:[],outputs:[],nodes});
@@ -89,6 +89,20 @@ test('a generic observation, an unrelated app, and a false file result cannot pr
  const task={intent:appIntent(),resources:[{id:'app',value:{target:'selected'}}],context:{resources:{app:{value:{target:'wrong'}}},unverified:[]},steps:3};
  assert.throws(()=>verifyOutcome(task,frame,{...node,effects:[]},{locals:frame.locals,context:task.context}),/identity/);
  assert.throws(()=>verifyOutcome(task,frame,{...node,condition:{ref:'locals.window',op:'truthy'}},{locals:frame.locals,context:task.context}),/observation object/);
+});
+test('a screenshot identifier cannot prove the artwork or a dispatched effect',()=>{
+ const observe={id:'capture',kind:'observe',tool:'browser.capture',args:{},output:'shot'},verify={id:'check',kind:'verify',condition:{ref:'locals.shot.captureId',op:'exists'},message:'Logo drawn',outcomeId:'logo',effects:['draw']};
+ const frame={id:'frame',procedure:{nodes:[observe,verify]},locals:{shot:{captureId:'a-real-capture'}},evidence:{shot:{kind:'observe',nodeId:'capture',observedStep:2}}},task={intent:{goal:{outcomes:[{id:'logo',kind:'information',description:'Draw the complete symbol and wordmark'}]}},frames:[],steps:3,context:{completedGraphs:[frame],unverified:[],completedEffects:[{frameId:'frame',nodeId:'draw'}]}};
+ assert.throws(()=>verifyOutcome(task,frame,verify,{locals:frame.locals}),/Screenshot metadata/);
+ task.outcomes=[{outcomeId:'logo',frameId:'frame',nodeId:'check',observationNode:'capture'}];assert.deepEqual(unsupportedCaptureOutcomes(task),task.outcomes);
+ verify.effects=[];task.intent.goal.outcomes[0]={id:'logo',kind:'state',description:'A screenshot was captured',check:{tool:'browser.capture',field:'captureId',op:'exists'}};
+ assert.equal(verifyOutcome(task,frame,verify,{locals:frame.locals}).matchedGoal,true);assert.deepEqual(unsupportedCaptureOutcomes(task),[]);
+});
+test('an interrupted drawing is not reconciled merely because a screenshot exists',async t=>{
+ const waiting=graph([{id:'ask',kind:'ask',label:'Wait',question:'Wait?',output:'answer',outputType:'string',next:'done'},done]),draw=graph([{id:'draw',kind:'action',label:'Draw',tool:'browser.pointer',args:{action:'stroke'},output:'drawn',next:'done'},done]);let captures=0,writes=0;
+ const {brain,store}=await setup(t,{plan:async()=>({procedure:waiting,inputs:{}})},{'browser.pointer':()=>{writes++;return {verified:false}},'browser.capture':()=>{captures++;return {captureId:'fresh'}}});
+ await brain.submit('draw');await brain.wait();const task=brain.current;task.question=null;task.status='paused';task.frames=[{id:'frame',procedure:draw,nodeId:'draw',inputs:{},locals:{},visits:{},evidence:{}}];task.pendingAction={nodeId:'draw',frameId:'frame',tool:'browser.pointer',args:{action:'stroke'},at:new Date().toISOString(),reconciliation:{tool:'browser.capture',args:{},applied:{ref:'locals.observation.captureId',op:'exists'},output:{verified:false}}};await store.call('saveTask',{task});
+ await brain.resume(task.id);await brain.wait();assert.equal(brain.current.status,'waiting');assert.ok(brain.current.pendingAction);assert.equal(captures,0);assert.equal(writes,0);
 });
 test('intermediate effect verification does not satisfy the separate task outcome',()=>{
  const observe={id:'read',kind:'observe',label:'Read intermediate file',tool:'files.inspect',args:{path:'C:\\intermediate.txt'},output:'file',next:'verify'};

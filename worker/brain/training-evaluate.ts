@@ -9,6 +9,7 @@ export function canvaSelectionGeometry(topLeft:any,bottomRight:any){
  const x=topLeft.bounds.x+topLeft.bounds.width/2,y=topLeft.bounds.y+topLeft.bounds.height/2,right=bottomRight.bounds.x+bottomRight.bounds.width/2,bottom=bottomRight.bounds.y+bottomRight.bounds.height/2;
  if(right<=x||bottom<=y)return null;return {x,y,width:right-x,height:bottom-y,centerX:(x+right)/2,centerY:(y+bottom)/2};
 }
+export function canvaZoom(page:any){const matches=[...new Set(String(page?.text||'').split(/\r?\n/).map((s:string)=>s.trim()).filter((s:string)=>/^\d+(?:\.\d+)?%$/.test(s)))];return matches.length===1?matches[0]:'';}
 
 /** Compare observed objects with the frozen grid spec, including counts and gaps. */
 export function evaluateGrid(items:Rectangle[],spec:GridSpec){
@@ -76,6 +77,21 @@ export function validateLessonEvidence(task:any,criterion:string,evidence:any){
  if(lesson==='lesson-08'&&criterion==='heart-color'){
   const c=task.context?.training?.canvaEditing;return !!c&&evidence.tool==='browser.observe'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&result.securityChallenge!==true&&typeof result.snapshot==='string'&&/^- button "Current color (?:Bright red|Vivid red)"$/m.test(result.snapshot)&&/^- image "(?:Bright red|Vivid red), Heart"$/m.test(result.snapshot);
  }
+ if(lesson==='lesson-08'&&criterion==='persisted-heart'){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='persistence'&&evidence.tool==='browser.observe'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&result.securityChallenge!==true&&typeof result.snapshot==='string'&&/^- image "(?:Bright red|Vivid red), Heart"$/m.test(result.snapshot)&&/^- menuitem "All changes saved"$/m.test(result.snapshot);
+ }
+ if(lesson==='lesson-09'&&['logo-visible','logo-reference'].includes(criterion)){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='logo'&&!!c.reference?.sha256&&evidence.tool==='browser.capture'&&result.tabId===c.tabId&&result.url===c.designUrl&&Number.isFinite(result.width)&&result.width>0&&Number.isFinite(result.height)&&result.height>0;
+ }
+ if(lesson==='lesson-09'&&criterion==='logo-native'){
+  const c=task.context?.training?.canvaEditing,effects=task.context?.completedEffects||[];return !!c&&c.exercise==='logo'&&evidence.tool==='browser.observe'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&result.securityChallenge!==true&&typeof result.snapshot==='string'&&/^- menuitem "All changes saved"$/m.test(result.snapshot)&&effects.some((e:any)=>e.tool==='browser.pointer'&&e.args?.action==='stroke')&&!effects.some((e:any)=>e.tool==='browser.act'&&e.args?.action==='upload');
+ }
+ if(lesson==='lesson-09'&&criterion==='selection-visible'){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='select-stroke'&&evidence.tool==='browser.capture'&&result.tabId===c.tabId&&result.url===c.designUrl&&Number.isFinite(result.width)&&result.width>0&&Number.isFinite(result.height)&&result.height>0;
+ }
+ if(lesson==='lesson-09'&&criterion==='selection-bounds'){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='select-stroke'&&evidence.tool==='browser.selection'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&[result.x,result.y,result.width,result.height,result.observedAt].every(Number.isFinite)&&result.width>0&&result.height>0;
+ }
  if(lesson==='lesson-08'&&['selection-top-left','selection-bottom-right'].includes(criterion)){
   const c=task.context?.training?.canvaEditing,expected=criterion==='selection-top-left'?'Resize selection from top left corner':'Resize selection from bottom right corner';return !!c&&evidence.tool==='browser.element'&&result.url===c.designUrl&&result.role==='button'&&result.name===expected&&result.disabled===false&&result.bounds&&[result.bounds.x,result.bounds.y,result.bounds.width,result.bounds.height,result.observedAt].every(Number.isFinite)&&result.bounds.width>0&&result.bounds.height>0;
  }
@@ -93,7 +109,8 @@ export function validateLessonEvidenceSet(task:any,evidence:Record<string,any>){
  const training=task.context?.training;
  if(training?.lessonId==='lesson-08'&&training.canvaEditing?.resizeMoveBaseline){
   const before=training.canvaEditing.resizeMoveBaseline,top=evidence['selection-top-left']?.content,bottom=evidence['selection-bottom-right']?.content,after=canvaSelectionGeometry(top,bottom),shot=evidence['heart-visible']?.content,color=evidence['heart-color']?.content;
-  return !!after&&!!shot&&!!color&&shot.width===before.viewportWidth&&shot.height===before.viewportHeight&&after.width<=before.width*.9&&after.height<=before.height*.9&&after.centerX>=before.centerX+40&&Math.max(Math.abs(top.observedAt-bottom.observedAt),Math.abs(top.observedAt-shot.observedAt),Math.abs(top.observedAt-color.observedAt))<=10000;
+  const sameView=shot?.width===before.viewportWidth&&(shot?.height===before.viewportHeight||!!before.zoom&&canvaZoom(color)===before.zoom);
+  return !!after&&!!shot&&!!color&&sameView&&after.width<=before.width*.9&&after.height<=before.height*.9&&after.centerX>=before.centerX+40&&Math.max(Math.abs(top.observedAt-bottom.observedAt),Math.abs(top.observedAt-shot.observedAt),Math.abs(top.observedAt-color.observedAt))<=10000;
  }
  if(task.context?.training?.lessonId!=='lesson-03')return true;
  const criteria=task.context.training.criteria||[];

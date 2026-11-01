@@ -21,7 +21,13 @@ export function folderIdentityTerms(request:any,outcomes:any[]):string[]{
 export function explicitBrowserProfile(query:string,request:string,includes:string[]=[]){
  const match=query.trim().match(/\bprofile\s+(?:named\s+)?["']?([^"']+?)["']?\s*$/i);
  const mentioned=(value:string)=>{const escaped=value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');return !!value&&new RegExp('\\bprofile\\s+(?:named\\s+)?["\']?'+escaped+'(?=["\'\\s.,;!?]|$)','i').test(request);};
- const names=match?[match[1].trim().replace(/[.,;!?]+$/,'')]:includes.map(s=>s.trim()).filter(mentioned);
+ const phrase=match?.[1].trim().replace(/[.,;!?]+$/,'');
+ // A router sometimes appends a description to the query, for example
+ // "Chrome profile hey already-open whiteboard". Accept only a prefix that
+ // also appears as the explicitly named profile in the original request.
+ const first=phrase?.match(/^([\w-]+)/)?.[1];
+ const direct=query.trim();
+ const names=phrase&&mentioned(phrase)?[phrase]:first&&mentioned(first)?[first]:mentioned(direct)?[direct]:includes.map(s=>s.trim()).filter(mentioned);
  if(names.length!==1||!mentioned(names[0]))return undefined;const name=names[0];
  const channel=/\bchrome\b/i.test(query)?'chrome':/\b(?:edge|msedge)\b/i.test(query)?'msedge':undefined;
  return {name,channel};

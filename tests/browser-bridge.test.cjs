@@ -7,9 +7,13 @@ const path=require('node:path');
 const os=require('node:os');
 const net=require('node:net');
 const {randomUUID}=require('node:crypto');
-const {BrowserAdapter}=require('../dist/worker/brain/browser.cjs');
+const {BrowserAdapter,browserOperationTimeout}=require('../dist/worker/brain/browser.cjs');
 const {BrowserCoordinator}=require('../dist/worker/brain/browser-coordinator.cjs');
 const {Tools}=require('../dist/worker/brain/tools.cjs');
+
+test('a stalled capture has a shorter timeout without shortening effectful pointer operations',()=>{
+ assert.equal(browserOperationTimeout('capture'),15000);assert.equal(browserOperationTimeout('pointer'),45000);assert.equal(browserOperationTimeout('navigate'),45000);
+});
 
 test('listing tabs before connection reports unknown rather than an empty browser',async t=>{
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muon-tabs-offline-')),adapter=new BrowserAdapter(dir);t.after(async()=>{await adapter.shutdown();fs.rmSync(dir,{recursive:true,force:true});});
