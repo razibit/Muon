@@ -7,6 +7,14 @@ const {Runtime}=require('../dist/worker/brain/runtime.cjs');
 const {digest,CONTRACT_VERSION}=require('../dist/worker/brain/contracts.cjs');
 const {validateGraph}=require('../dist/worker/brain/graph.cjs');
 const {startTrainerServer}=require('../dist/desktop/trainer.cjs');
+const {repeatedBrowserActionChanged}=require('../dist/worker/brain/runtime.cjs');
+
+test('a repeated browser fill is allowed only if fresh target state changed',async()=>{
+ const args={action:'fill',role:'searchbox',name:'Search elements',value:'heart'};
+ assert.equal(await repeatedBrowserActionChanged('browser.act',args,async()=>({disabled:false,value:''})),true);
+ for(const result of [{disabled:false,value:'heart'},{disabled:true,value:''},{disabled:false,value:null}])assert.equal(await repeatedBrowserActionChanged('browser.act',args,async()=>result),false);
+ assert.equal(await repeatedBrowserActionChanged('browser.act',{...args,action:'click'},async()=>({})),false);assert.equal(await repeatedBrowserActionChanged('browser.select',{},async()=>({})),true);
+});
 
 const training=()=>({runId:randomUUID(),lessonId:'lesson-01',criteria:['page'],environment:'live'});
 const done={id:'done',kind:'return',label:'Done',values:{},summary:'Observed'};

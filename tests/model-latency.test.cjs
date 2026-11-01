@@ -1,6 +1,16 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {MetaPlanner,metaTransport}=require('../dist/worker/brain/model.cjs');
+const {MetaPlanner,metaTransport,validateLearnExpansion,compactPlanningEvidence}=require('../dist/worker/brain/model.cjs');
+
+test('a learned step cannot immediately delegate the same work again',()=>{
+ const nested={entry:'observe',nodes:[{id:'observe',kind:'observe',next:'gap'},{id:'gap',kind:'learn',next:'done'},{id:'done',kind:'return'}]};assert.throws(()=>validateLearnExpansion(nested),/deferred itself/);
+ const actionable={entry:'observe',nodes:[{id:'observe',kind:'observe',next:'act'},{id:'act',kind:'action',next:'gap'},{id:'gap',kind:'learn',next:'done'},{id:'done',kind:'return'}]};assert.doesNotThrow(()=>validateLearnExpansion(actionable));
+ const readOnly={entry:'observe',nodes:[{id:'observe',kind:'observe',next:'done'},{id:'done',kind:'return'}]};assert.doesNotThrow(()=>validateLearnExpansion(readOnly));
+});
+test('planning removes repeated accessibility boilerplate without changing stored evidence',()=>{
+ const original={snapshot:'- generic\n- tab "Elements"\n- InlineTextBox "Elements"\n- searchbox "Search elements"',text:'Canva editor',nested:{imageDataUrl:'data:image/png;base64,AA=='}};const result=compactPlanningEvidence(original);
+ assert.match(result.snapshot,/tab "Elements"/);assert.match(result.snapshot,/searchbox "Search elements"/);assert.doesNotMatch(result.snapshot,/InlineTextBox|^- generic$/m);assert.match(original.snapshot,/InlineTextBox/);assert.equal(result.nested.imageDataUrl,original.nested.imageDataUrl);
+});
 
 test('planner records task-linked validation attempts without logging task content',async()=>{
  const events=[];let calls=0;const traces=[];
@@ -23,6 +33,10 @@ test('invalid graph telemetry reports a fixed reason without its private node id
  await planner.plan({id:'task-graph',request:'private request',context:{},frames:[],error:null,pendingAction:null},[],[],new AbortController().signal);
  assert.equal(events[0].data.phase,'graph');assert.equal(events[0].data.category,'dangling_edge');assert.equal(events[1].data.ok,true);
  assert.doesNotMatch(JSON.stringify(events),/private/);
+});
+test('model output cannot assign fixture provenance to a live proposal',async()=>{
+ const graph={id:'candidate',version:1,title:'Navigate',description:'Observe',trainingEnvironment:'fixture',inputs:[],outputs:[],entry:'done',nodes:[{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]},planner=new MetaPlanner(async()=>({procedure:graph,inputs:{}}),{call:async()=>[]});
+ const result=await planner.plan({id:'task',request:'Open the page',context:{},frames:[],error:null,pendingAction:null},[],[],new AbortController().signal);assert.equal(result.procedure.trainingEnvironment,undefined);
 });
 
 test('Meta transport records timing and cache usage against the task without payload or key',async()=>{

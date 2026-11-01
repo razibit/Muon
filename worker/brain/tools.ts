@@ -13,6 +13,7 @@ import {renderFilename} from '../core';
 import {accepts,valueType,ValueType,readRef} from './graph';
 import {validateValue} from './contracts';
 import {toolSchemas} from './tool-contracts';
+import {waitForCreatedCanvaTab} from './training-browser';
 
 // The live messaging lesson is strictly a self-chat draft. In particular,
 // generic scripts, key presses, pointer input and APIs cannot bypass it.
@@ -109,6 +110,76 @@ export function guardVisualTraining(name:string,args:any,context:ToolContext,eff
  if(effect==='write')return reject();
 }
 
+/** The planner cannot silently substitute a fresh or different profile. */
+export function boundBrowserProfile(args:any,context:ToolContext,fixture=false){
+ const facts=context.facts?.context||{},required=facts.resolvedBrowserProfileId;
+ if(fixture)return undefined;
+ if(required&&args.profileId&&args.profileId!==required)throw Object.assign(new Error('The requested browser profile does not match the selected profile.'),{notDispatched:true});
+ if(!required&&!args.profileId&&!facts.browserDeferredProfileId&&/\b(?:chrome|edge|browser)\s+profile\s+(?:named\s+)?["']?[\w-]+/i.test(context.request||''))throw Object.assign(new Error('Resolve the explicitly requested browser profile before opening the page.'),{notDispatched:true});
+ return required||args.profileId||facts.browserDeferredProfileId;
+}
+
+export async function selectBoundBrowserTab(browser:Pick<BrowserAdapter,'sessionInfo'|'listProfiles'|'connect'|'tabs'|'select'>,args:any,context:ToolContext){
+ const required=context.facts?.context?.resolvedBrowserProfileId;
+ if(required){
+  if(args.profileId&&args.profileId!==required)throw Object.assign(new Error('Select a tab in the requested profile.'),{notDispatched:true});
+  if(browser.sessionInfo.mode!=='muon'||browser.sessionInfo.profileId!==required){const profile=(await browser.listProfiles()).find(p=>p.id===required&&p.paired&&p.connected);if(!profile)throw Object.assign(new Error('The requested browser profile is not connected.'),{notDispatched:true});await browser.connect('',profile.channel,context.signal,{mode:'existing',profileId:required,scopeProfile:true,requireExisting:true});}
+  const tabs:any=await browser.tabs(context.signal,false);if(args.tabId!==undefined&&!tabs.tabs?.some((t:any)=>t.id===args.tabId))throw Object.assign(new Error('The tab is not in the requested profile.'),{notDispatched:true});
+ }
+ return browser.select(args.index,context.signal,args.tabId,required||args.profileId);
+}
+
+// A worker restart drops its in-memory browser session. Reattach only when the
+// last completed target-changing action names an observed tab in the bound
+// profile. Do not guess after a later navigation or an uncertain action.
+export async function restoreBrowserCheckpoint(browser:Pick<BrowserAdapter,'sessionInfo'|'listProfiles'|'connect'|'tabs'|'select'>,context:ToolContext){
+ if(browser.sessionInfo.connected)return null;
+ const state=context.facts?.context,profileId=state?.resolvedBrowserProfileId,pending=context.facts?.pendingAction;if(!profileId||pending&&['browser.select','browser.open','browser.navigate'].includes(pending.tool))return null;
+ const effects=Array.isArray(state.completedEffects)?state.completedEffects:[],last=[...effects].reverse().find((e:any)=>['browser.select','browser.open','browser.navigate'].includes(e.tool));
+ if(last?.tool!=='browser.select'||!Number.isSafeInteger(last.args?.tabId)||last.args.profileId&&last.args.profileId!==profileId)return null;
+ await selectBoundBrowserTab(browser,{tabId:last.args.tabId,profileId},context);return {profileId,tabId:last.args.tabId};
+}
+
+// During whiteboard creation no editor writes are allowed. The one permitted
+// click is Canva's explicit create-new control on a trainer-owned home tab.
+export async function guardCanvaTraining(name:string,args:any,context:ToolContext,browser:Pick<BrowserAdapter,'observe'|'sessionInfo'|'tabs'|'element'>,effect:'read'|'write'){
+ const training=context.facts?.context?.training;if(training?.lessonId!=='lesson-08'||training.environment!=='live'||effect==='read')return;
+ const reject=()=>{throw Object.assign(new Error('Canva training is restricted to its isolated whiteboard and permitted controls.'),{notDispatched:true});};
+ const editing=training.canvaEditing;
+ if(editing){
+  if(context.facts?.context?.resolvedBrowserProfileId!==editing.profileId)return reject();
+  if(name==='browser.connect')return args.mode!=='fresh'&&(!args.profileId||args.profileId===editing.profileId)?undefined:reject();
+  if(name==='browser.select')return args.tabId===editing.tabId&&(!args.profileId||args.profileId===editing.profileId)?undefined:reject();
+  if(!['browser.act','browser.pointer'].includes(name))return reject();
+  const s=browser.sessionInfo;if(s.mode!=='muon'||s.profileId!==editing.profileId||s.tabId!==editing.tabId)return reject();
+  const page=await browser.observe({},context.signal);try{const actual=new URL(page.url),expected=new URL(editing.designUrl);if(actual.origin!==expected.origin||actual.pathname!==expected.pathname)return reject();}catch{return reject();}
+  if(name==='browser.act'){
+   if(!['click','fill','select','check','press'].includes(args.action)||/\b(?:share|publish|download|export|print|delete design|move to trash|invite)\b/i.test(String(args.name||'')))return reject();
+   if(args.action==='press'&&!/^(?:Escape|Enter|Tab|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Backspace|Delete)$/i.test(String(args.value||'')))return reject();
+   return;
+  }
+  const shot=training.canvaCapture;if(!shot||shot.captureId!==args.captureId||shot.tabId!==editing.tabId||shot.url!==page.url||!Number.isFinite(shot.width)||!Number.isFinite(shot.height)||!Array.isArray(args.points))return reject();
+  const canvas=await browser.element({role:'main',name:'Canvas'},context.signal),bounds=[canvas?.bounds];
+  // Single clicks may also choose an element in Canva's side panel. Strokes
+  // and drags remain confined to the canvas itself.
+  if(args.action==='click'&&args.points.length===1){try{bounds.push((await browser.element({role:'complementary',name:'Side Panel'},context.signal))?.bounds);}catch{}}
+  const within=(p:any,b:any)=>b&&[b.x,b.y,b.width,b.height].every(Number.isFinite)&&b.width>0&&b.height>0&&p.x*(shot.width-1)/1000>=b.x&&p.x*(shot.width-1)/1000<=b.x+b.width&&p.y*(shot.height-1)/1000>=b.y&&p.y*(shot.height-1)/1000<=b.y+b.height;
+  if(!args.points.every((p:any)=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=0&&p.x<=1000&&p.y>=0&&p.y<=1000&&bounds.some(b=>within(p,b))))return reject();
+  return;
+ }
+ const c=training.canvaCreation;if(!c||!Array.isArray(c.baselineTabIds)||!Number.isSafeInteger(c.homeTabId)||typeof c.profileId!=='string'||context.facts?.context?.resolvedBrowserProfileId!==c.profileId)return reject();
+ if(name==='browser.connect')return args.mode!=='fresh'&&(!args.profileId||args.profileId===c.profileId)?undefined:reject();
+ if(name==='browser.open')return args.url==='https://www.canva.com/'&&(!args.profileId||args.profileId===c.profileId)?undefined:reject();
+ if(name==='browser.select'){
+  if(args.profileId&&args.profileId!==c.profileId)return reject();
+  if(args.tabId===undefined&&Number.isInteger(args.index)){if(browser.sessionInfo.mode!=='muon'||browser.sessionInfo.profileId!==c.profileId)return reject();const tabs:any=await browser.tabs(context.signal,false),entry=tabs.tabs?.[args.index];if(!entry||!Number.isSafeInteger(entry.id))return reject();args.tabId=entry.id;delete args.index;}
+  return Number.isSafeInteger(args.tabId)&&(args.tabId===c.homeTabId||!c.baselineTabIds.includes(args.tabId))?undefined:reject();
+ }
+ if(name!=='browser.act'||args.action!=='click'||args.role!=='link'||args.name!=='Whiteboard Create new (opens in a new tab or window)')return reject();
+ const s=browser.sessionInfo;if(s.mode!=='muon'||s.profileId!==c.profileId||!Number.isSafeInteger(s.tabId)||s.tabId!==c.homeTabId&&c.baselineTabIds.includes(s.tabId))return reject();
+ const page=await browser.observe({},context.signal);try{const url=new URL(page.url);if(url.origin==='https://www.canva.com'&&url.pathname==='/')return;}catch{}return reject();
+}
+
 export class Tools implements ToolHost {
  private specs=new Map<string,ToolSpec>();readonly browser:BrowserAdapter;readonly browserCoordinator:BrowserCoordinator;private processes=new Processes();private taskId='';private physicalWatching=false;private watchers:fsSync.FSWatcher[]=[];private watched=new Set<string>();private invalidated:((prefix:string,path?:string)=>void)|null=null;
  constructor(private root:string,private dataDir:string,private store:Store,private native:(op:string,args?:any,timeout?:number)=>Promise<any>,private cancelNative:()=>Promise<void>,private takeover:(fn:(()=>void)|null)=>void){
@@ -168,6 +239,7 @@ export class Tools implements ToolHost {
   add('capabilities.inspect','Read available browser and Windows access capabilities. Connection status is live evidence, not personal knowledge.','read',{},async()=>({drivers:[{id:'extension',operations:['tabs','observe','element','act','run'],foreground:false,resources:await this.browser.listProfiles()},{id:'debugging',operations:['tabs','observe','act','run'],identity:'verified by profile window challenge',requiresBrowserApproval:true},{id:'isolated',operations:['open','observe','element','act','run'],signedIn:false},{id:'windows',operations:['inspect','control','capture','input','launch'],foreground:true,pageScripts:false,resources:await this.native('browsers')}],observedAt:Date.now()}));
   add('browser.profiles','List paired Chrome/Edge profiles and whether each is connected, plus discovered profiles that have not been mapped. Never assume a browser-wide process means an individual profile is connected.','read',{},async()=>({profiles:await this.browser.listProfiles(),observedAt:Date.now()}));
   add('browser.connect','Connect a fresh browser or defer an installed profile until its page target is known.','write',{profile:'observed directory optional',profileId:'observed profile identity optional',channel:'chrome|msedge optional',mode:'existing|fresh|devtools|cdp|extension optional',cdpEndpoint:'explicit loopback endpoint optional'},async(a,c)=>{
+   const required=c.facts?.context?.resolvedBrowserProfileId;if(required){if(a.mode==='fresh'||a.profileId&&a.profileId!==required)throw Object.assign(new Error('This task requires the selected browser profile.'),{notDispatched:true});a={...a,profileId:required};}
    if(c.request&&a.mode!=='fresh'){
     const profiles=await this.browser.listProfiles();const selected=profiles.find(p=>a.profileId?(p.id===a.profileId||p.installationId===a.profileId):a.profile&&p.channel===(a.channel||'chrome')&&p.profile===a.profile);
     if((a.profileId||a.profile)&&!selected)throw Object.assign(new Error('The requested browser profile is unavailable.'),{notDispatched:true});
@@ -179,13 +251,13 @@ export class Tools implements ToolHost {
    return this.browser.connect(a.profile||'',a.channel||'chrome',c.signal,{...a,mode:a.mode||'existing',...(c.facts?.context?.training?.lessonId==='lesson-10'&&c.facts.context.training.environment==='fixture'?{headless:true}:{})});
   });
   add('browser.observe','Read visible text and accessible structure of the selected tab.','read',{},async(a,c)=>this.browser.observe(a,c.signal));
-  add('browser.capture','Capture the selected paired-browser tab. Returns imageDataUrl, captureId and viewport geometry.','read',{},async(_a,c)=>this.browser.capture(c.signal));
+  add('browser.capture','Capture the selected paired-browser tab. Returns imageDataUrl, captureId and viewport geometry.','read',{},async(_a,c)=>{const result=await this.browser.capture(c.signal);const training=c.facts?.context?.training;if(training?.canvaEditing)training.canvaCapture={captureId:result.captureId,tabId:result.tabId,url:result.url,width:result.width,height:result.height};return result;});
   add('browser.element','Reacquire an exact accessible element and inspect its value, disabled state and bounds.','read',{role:'observed ARIA role',name:'exact accessible name'},async(a,c)=>z.object({role:z.string(),name:z.string(),value:z.string().nullable(),disabled:z.boolean(),bounds:z.object({x:z.number(),y:z.number(),width:z.number().positive(),height:z.number().positive()}),url:z.string(),observedAt:z.number()}).parse(await this.browser.element(a,c.signal)));
   add('browser.media','Inspect media identity and state; sampleMs up to 3000 checks whether playback advances.','read',{sampleMs:'number optional'},async(a,c)=>this.browser.media(a,c.signal));
   add('browser.mediaControl','Play the current video muted or pause it; inspect playback separately.','write',{action:'playMuted|pause'},async(a,c)=>this.browser.mediaControl(a,c.signal));
   add('browser.pointer','Use a fresh browser capture for a click, drag or continuous stroke. Coordinates are 0-1000 within the capture.','write',{captureId:'string',action:'click|drag|stroke',points:'array of {x,y}'},async(a,c)=>this.browser.pointer(a,c.signal));
-  add('browser.tabs','List connected tabs; complete=false means no browser is connected and does not prove there are no tabs. allProfiles includes tabs in all paired connected profiles.','read',{allProfiles:'boolean optional'},async(a,c)=>this.browser.tabs(c.signal,!!a.allProfiles));
-  add('browser.select','Select an observed stable tab ID and profile, or an index from the last tab list, without focusing its window.','write',{index:'number optional',tabId:'number optional',profileId:'paired profile ID optional'},async(a,c)=>this.browser.select(a.index,c.signal,a.tabId,a.profileId));
+  add('browser.tabs','List connected tabs; complete=false means no browser is connected and does not prove there are no tabs. allProfiles includes tabs in all paired connected profiles.','read',{allProfiles:'boolean optional'},async(a,c)=>{const state=c.facts?.context,creation=state?.training?.canvaCreation;if(!a.allProfiles&&creation&&state.completedEffects?.some((e:any)=>e.tool==='browser.act'&&e.args?.action==='click'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)'))return waitForCreatedCanvaTab(this.browser,creation,c.signal);return this.browser.tabs(c.signal,!!a.allProfiles);});
+  add('browser.select','Select an observed stable tab ID and profile, or an index from the last tab list, without focusing its window.','write',{index:'number optional',tabId:'number optional',profileId:'paired profile ID optional'},async(a,c)=>selectBoundBrowserTab(this.browser,a,c));
   add('browser.open','Choose an installed profile, verify its identity, and open a site using an available route. Ask if the account is unclear. Set requireExisting=false only for public tasks.','write',{url:'HTTP(S) URL',profileId:'observed installed or paired profile ID optional',channel:'explicitly requested chrome|msedge optional',scope:'user for reusable choices; task for this time only; optional',requireExisting:'boolean optional: true if signed-in state may be needed; false only for public tasks'},async(a,c)=>this.openBrowser(a,c));
   add('browser.navigate','Navigate the selected tab to a known URL. If no tab is selected, choose a profile for the site first.','write',{url:'HTTP(S) URL'},async(a,c)=>!this.browser.connected||!!c.facts?.context?.browserDeferredProfileId||this.browser.sessionInfo.mode==='devtools'&&!this.browser.sessionInfo.taskActive||this.browser.sessionInfo.mode==='muon'&&this.browser.sessionInfo.tabId===null?this.openBrowser(a,c):this.browser.navigate(a.url,c.signal));
   add('browser.act','Use a current semantic locator. Click/press/select/upload need subsequent verification.','write',{role:'observed ARIA role',name:'exact accessible name',action:'click|fill|press|select|check|upload',value:'string, boolean or file paths'},async(a,c)=>this.browser.act(a,c.signal));
@@ -217,7 +289,8 @@ export class Tools implements ToolHost {
   add('api.request','Call an explicitly configured documented API. Inspect effects separately with api.read.','write',{service:'configured service ID',path:'relative endpoint',method:'POST|PUT|PATCH|DELETE',body:'object optional'},async(a,c)=>this.requestService(a,c));
  }
  private async openBrowser(a:any,c:ToolContext){
-  try{const context=c.facts?.context||{},fixture=context.training?.lessonId==='lesson-10'&&context.training.environment==='fixture';const result=await this.browserCoordinator.open(String(a.url),{profileId:fixture?undefined:a.profileId||context.browserDeferredProfileId,channel:a.channel,requireExisting:fixture?false:a.requireExisting,headless:fixture,taskId:c.taskId,scope:a.scope,debugDecision:context.browserDebugDecision},c.signal);delete context.browserDebugDecision;delete context.browserDeferredProfileId;return result;}catch(e:any){
+  try{const context=c.facts?.context||{},fixture=context.training?.lessonId==='lesson-10'&&context.training.environment==='fixture';
+   const result=await this.browserCoordinator.open(String(a.url),{profileId:boundBrowserProfile(a,c,fixture),channel:a.channel,requireExisting:fixture?false:a.requireExisting,headless:fixture,taskId:c.taskId,scope:a.scope,debugDecision:context.browserDebugDecision},c.signal);delete context.browserDebugDecision;delete context.browserDeferredProfileId;return result;}catch(e:any){
    if(c.signal.aborted||['INPUT_REQUIRED','BROWSER_DEBUG_SETUP'].includes(e.code)||!e.notDispatched)throw e;
    e.code='CAPABILITY_UNAVAILABLE';e.message+=' Background capability is unavailable. Inspect capabilities and the requested resource using Windows controls; preserve the requested identity and verify effects. Do not retry the same connection or launch.';throw e;
   }
@@ -234,7 +307,7 @@ export class Tools implements ToolHost {
  }
  catalog(){return [...this.specs.values()].map(({execute,...spec})=>spec);}
  async confirmBrowserProfile(origin:string,profileId:string){return this.browserCoordinator.remember(origin,profileId);}
- async run(name:string,args:any,context:ToolContext,readOnly:boolean){const tool=this.specs.get(name);if(!tool)throw new Error(`Unknown tool ${name}`);if(readOnly&&tool.effect!=='read')throw new Error('An observation cannot dispatch an effect');context.signal.throwIfAborted();try{validateValue(tool.inputSchema,args,'arguments');}catch(e:any){e.notDispatched=true;throw e;}const start=performance.now(),span={spanId:randomUUID(),tool:name,frameId:context.frameId,nodeId:context.nodeId,procedureId:context.procedureId,procedureVersion:context.procedureVersion,runId:context.runId,lessonId:context.lessonId};await this.store.call('event',{taskId:context.taskId,kind:'tool.started',data:span});try{await guardMessagingTraining(name,args,context,this.browser,tool.effect);await guardDocumentTraining(name,args,context,tool.effect);await guardFileTraining(name,args,context,tool.effect);guardLayoutTraining(name,args,context,tool.effect);guardVisualTraining(name,args,context,tool.effect);const visual=name.startsWith('screen.')||name==='windows.focus'||name==='windows.control'||name==='windows.arrange';if(visual&&!this.physicalWatching){await this.native('watch',{enabled:true});this.physicalWatching=true;}else if(name.startsWith('browser.')&&this.physicalWatching){await this.native('watch',{enabled:false});this.physicalWatching=false;}const result=await tool.execute(args,context);validateValue(tool.outputSchema,result,'tool result');await this.store.call('event',{taskId:context.taskId,kind:'tool.result',data:{...span,latencyMs:Math.round(performance.now()-start),verified:result?.verified??null,dispatchStatus:tool.effect==='read'?'not_dispatched':'applied',observationId:randomUUID()}});return result;}catch(e:any){if(/^(File changed since inspection|Use actual conversion|Capture expired|Pixels changed since capture|Window geometry or focus changed|Target missing or ambiguous|Training document is not the selected)/.test(e.message))e.notDispatched=true;await this.store.call('event',{taskId:context.taskId,kind:'tool.error',data:{...span,latencyMs:Math.round(performance.now()-start),message:e.message,dispatchStatus:e.notDispatched?'not_dispatched':'unknown',cancelled:context.signal.aborted}});throw e;}}
+ async run(name:string,args:any,context:ToolContext,readOnly:boolean){const tool=this.specs.get(name);if(!tool)throw new Error(`Unknown tool ${name}`);if(readOnly&&tool.effect!=='read')throw new Error('An observation cannot dispatch an effect');context.signal.throwIfAborted();try{validateValue(tool.inputSchema,args,'arguments');}catch(e:any){e.notDispatched=true;throw e;}const start=performance.now(),span={spanId:randomUUID(),tool:name,frameId:context.frameId,nodeId:context.nodeId,procedureId:context.procedureId,procedureVersion:context.procedureVersion,runId:context.runId,lessonId:context.lessonId};await this.store.call('event',{taskId:context.taskId,kind:'tool.started',data:span});try{if(['browser.observe','browser.capture','browser.element','browser.media','browser.mediaControl','browser.act','browser.pointer'].includes(name)){const restored=await restoreBrowserCheckpoint(this.browser,context);if(restored)await this.store.call('event',{taskId:context.taskId,kind:'browser.checkpoint.restored',data:{...span,...restored}});}await guardMessagingTraining(name,args,context,this.browser,tool.effect);await guardCanvaTraining(name,args,context,this.browser,tool.effect);await guardDocumentTraining(name,args,context,tool.effect);await guardFileTraining(name,args,context,tool.effect);guardLayoutTraining(name,args,context,tool.effect);guardVisualTraining(name,args,context,tool.effect);const visual=name.startsWith('screen.')||name==='windows.focus'||name==='windows.control'||name==='windows.arrange';if(visual&&!this.physicalWatching){await this.native('watch',{enabled:true});this.physicalWatching=true;}else if(name.startsWith('browser.')&&this.physicalWatching){await this.native('watch',{enabled:false});this.physicalWatching=false;}const result=await tool.execute(args,context);validateValue(tool.outputSchema,result,'tool result');await this.store.call('event',{taskId:context.taskId,kind:'tool.result',data:{...span,latencyMs:Math.round(performance.now()-start),verified:result?.verified??null,dispatchStatus:tool.effect==='read'?'not_dispatched':'applied',observationId:randomUUID()}});return result;}catch(e:any){if(/^(File changed since inspection|Use actual conversion|Capture expired|Pixels changed since capture|Window geometry or focus changed|Target missing or ambiguous|Training document is not the selected)/.test(e.message))e.notDispatched=true;await this.store.call('event',{taskId:context.taskId,kind:'tool.error',data:{...span,latencyMs:Math.round(performance.now()-start),message:e.message,dispatchStatus:e.notDispatched?'not_dispatched':'unknown',cancelled:context.signal.aborted}});throw e;}}
  private scriptDir(id:string){if(!/^[a-f0-9]{64}$/.test(id))throw new Error('Invalid script identity');return path.join(this.dataDir,'scripts',id);}
  private async runScript(a:any,c:ToolContext,fixture:boolean){
   const dir=this.scriptDir(a.id),manifest=JSON.parse(await fs.readFile(path.join(dir,'manifest.json'),'utf8'));if(!fixture&&!manifest.fixturePassed)throw new Error('Test this script before running it');

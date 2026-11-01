@@ -136,6 +136,12 @@ test('a learned gap keeps caller input bindings when reused with a changed folde
  await brain.submit('learn folder',{},{procedure:main,inputs:{folder:'first'}});await brain.wait();assert.equal(brain.current.result.values.folder,'first');const revised=await store.call('procedure',{id:main.id,version:2});assert.deepEqual(revised.nodes[0].args.folder,{$ref:'inputs.folder'});
  const wrapper=procedure([{id:'call',kind:'call',label:'Reuse changed binding',procedureId:revised.id,version:revised.version,args:{folder:'second'},output:'result',next:'done'},ret({folder:{$ref:'locals.result.folder'}})],{outputs:[port('folder')]});await brain.submit('use another folder',{},{procedure:wrapper,inputs:{}});await brain.wait();assert.equal(brain.current.result.values.folder,'second');
 });
+test('a learned gap unwraps its single same-named output for later nodes',async t=>{
+ const main=procedure([{id:'gap',kind:'learn',label:'Learn control',instruction:'Identify the control',output:'control',next:'done'},ret({name:{$ref:'locals.control.name'}})],{outputs:[port('name')]});
+ const child=procedure([ret({control:{name:'Whiteboard'}})],{outputs:[port('control','object')]});const {brain,store}=await runtime(t,{plan:async()=>({procedure:child,inputs:{}})});
+ await brain.submit('learn control',{},{procedure:main,inputs:{}});await brain.wait();assert.equal(brain.current.status,'completed');assert.equal(brain.current.result.values.name,'Whiteboard');
+ const revised=await store.call('procedure',{id:main.id,version:2});assert.equal(revised.nodes[0].resultPath,'control');
+});
 test('an uncertain action is blocked without replay; cancellation stops later nodes',async t=>{
  const p=procedure([{id:'write',kind:'action',label:'Write',tool:'write',args:{},output:'result',next:'done'},ret()]);let writes=0;
  const {brain}=await runtime(t,{plan:async()=>({procedure:p,inputs:{}})},{write:()=>{writes++;throw new Error('Connection lost after dispatch');}});

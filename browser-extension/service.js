@@ -1,17 +1,17 @@
 const HOST='com.muon.browser';
-let port=null,profileId='',label='',paired=false,connected=false,pairWaiter=null,lastError='';
+let port=null,profileId='',label='',paired=false,connected=false,identified=false,pairWaiter=null,lastError='';
 const channel=navigator.userAgent.includes('Edg/')?'msedge':'chrome';
 const attached=new Set(),ownedTabs=new Set(),intentionalDetach=new Set(),inflight=new Map(),cancelled=new Set();
 const captures=new Map(),pressed=new Map();
 function send(message){try{port?.postMessage(message);}catch{}}
 async function identity(){const stored=await chrome.storage.local.get(['profileId','label']);profileId=stored.profileId||crypto.randomUUID();label=stored.label||'';await chrome.storage.local.set({profileId});send({type:'hello',id:profileId,label,channel});}
 function connect(){
- if(port)return;try{const p=chrome.runtime.connectNative(HOST);port=p;p.onMessage.addListener(onMessage);p.onDisconnect.addListener(()=>{lastError=chrome.runtime.lastError?.message||'';if(port===p)port=null;connected=false;paired=false;void stopAll(false,true);if(pairWaiter){pairWaiter({ok:false,error:'The browser bridge disconnected.'});pairWaiter=null;}setTimeout(connect,5000);});identity();}catch(e){connected=false;lastError=String(e?.message||e);}
+ if(port)return;try{const p=chrome.runtime.connectNative(HOST);port=p;p.onMessage.addListener(onMessage);p.onDisconnect.addListener(()=>{lastError=chrome.runtime.lastError?.message||'';if(port===p)port=null;connected=false;identified=false;paired=false;void stopAll(false,true);if(pairWaiter){pairWaiter({ok:false,error:'The browser bridge disconnected.'});pairWaiter=null;}setTimeout(connect,5000);});identity();}catch(e){connected=false;identified=false;lastError=String(e?.message||e);}
 }
 async function onMessage(m){
- if(m.type==='identify'){connected=true;lastError='';await identity();return;}
- if(m.type==='host-status'){connected=!!m.connected;if(!connected){paired=false;void stopAll(false,true);}return;}
- if(m.type==='status'){paired=!!m.paired;if(m.label){label=m.label;await chrome.storage.local.set({label});}return;}
+ if(m.type==='identify'){connected=true;identified=false;lastError='';await identity();return;}
+ if(m.type==='host-status'){connected=!!m.connected;if(!connected){identified=false;paired=false;void stopAll(false,true);}return;}
+ if(m.type==='status'){identified=true;paired=!!m.paired;if(m.label){label=m.label;await chrome.storage.local.set({label});}return;}
  if(m.type==='pair-result'){if(m.ok){paired=true;label=m.label;await chrome.storage.local.set({label});}if(pairWaiter){pairWaiter(m);pairWaiter=null;}return;}
  if(m.type==='cancel'){if(inflight.has(m.id)){cancelled.add(m.id);const tabId=inflight.get(m.id);if(tabId!=null)try{await chrome.debugger.sendCommand({tabId},'Runtime.terminateExecution');}catch{}}return;}
  if(m.type!=='request'||!paired)return;
@@ -24,10 +24,10 @@ chrome.alarms.create('muon-reconnect',{periodInMinutes:0.5});chrome.alarms.onAla
 chrome.runtime.onStartup.addListener(connect);chrome.runtime.onInstalled.addListener(connect);connect();
 chrome.runtime.onMessage.addListener((m,sender,reply)=>{
  if(sender.id!==chrome.runtime.id||!sender.url?.startsWith(chrome.runtime.getURL('popup.html')))return;
- if(m.type==='popup-status'){connect();reply({connected,paired,label,error:lastError});return;}
+ if(m.type==='popup-status'){connect();reply({connected:connected&&identified,connecting:connected&&!identified,paired,label,error:lastError});return;}
  if(m.type==='popup-stop'){stopAll(true).then(()=>reply({ok:true}));return true;}
  if(m.type==='popup-pair'){
-  if(!connected){reply({ok:false,error:'Open Muon and set up the browser bridge first.'});return;}
+  if(!connected||!identified){reply({ok:false,error:connected?'Muon is connecting to this profile; try pairing again in a moment.':'Open Muon and set up the browser bridge first.'});return;}
   if(pairWaiter){reply({ok:false,error:'Pairing is already in progress.'});return;}
   const timer=setTimeout(()=>{if(pairWaiter){pairWaiter({ok:false,error:'Pairing timed out. Open Muon and try again.'});pairWaiter=null;}},5000);
   pairWaiter=result=>{clearTimeout(timer);reply(result);};send({type:'pair',label:String(m.label||''),channel});return true;

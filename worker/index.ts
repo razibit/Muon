@@ -12,6 +12,8 @@ import {MetaPlanner,metaTransport,Planner} from './brain/model';
 import {Runtime} from './brain/runtime';
 import {Tools} from './brain/tools';
 import {installBrowserHost} from './brain/browser-bridge';
+import {trainingBrowserTabs} from './brain/training-browser';
+import {canvaSelectionGeometry} from './brain/training-evaluate';
 import {validateGraph,parseQuestionAnswer} from './brain/graph';
 import type {Question} from './brain/graph';
 import {spokenQuestion,spokenResult,splitSpeech} from './speech';
@@ -206,7 +208,30 @@ async function dispatch(op:string,a:any={}){switch(op){
  case 'trainingSubmit':{
   const text=String(a.text||'').trim(),lessonId=String(a.lessonId||'');
   if(!text||text.length>10000||!/^lesson-(0[1-9]|10)$/.test(lessonId)||!Array.isArray(a.criteria)||!a.criteria.length||a.criteria.length>30||a.criteria.some((v:any)=>typeof v!=='string'||!v.trim()||v.length>120)||new Set(a.criteria).size!==a.criteria.length||!['live','fixture'].includes(a.environment))throw new Error('Training requires a lesson, task, environment, and distinct frozen criteria');
-  let trainingDocument:string|undefined,trainingFolder:string|undefined,fileCriteria:{source:string;destination:string;text:string}|undefined,layoutWindows:{id:string;handle:number;pid:number;title:string;bounds:number[]}[]|undefined,visualFixture:{handle:number;pid:number;title:string;receiptPath:string}|undefined,fixtureUrl:string|undefined,fixtureMessage:string|undefined,fixtureReceipt:string|undefined;
+  let trainingDocument:string|undefined,trainingFolder:string|undefined,fileCriteria:{source:string;destination:string;text:string}|undefined,layoutWindows:{id:string;handle:number;pid:number;title:string;bounds:number[]}[]|undefined,visualFixture:{handle:number;pid:number;title:string;receiptPath:string}|undefined,fixtureUrl:string|undefined,fixtureMessage:string|undefined,fixtureReceipt:string|undefined,canvaCreation:{profileId:string;homeTabId:number;baselineTabIds:number[]}|undefined,canvaEditing:{profileId:string;tabId:number;designUrl:string;creationTaskId:string;resizeMoveBaseline?:{x:number;y:number;width:number;height:number;centerX:number;centerY:number;viewportWidth:number;viewportHeight:number}}|undefined;
+  if(lessonId==='lesson-08'&&a.environment==='live'&&a.canvaEditing){
+   const source=await brain.get(String(a.canvaEditing.creationTaskId||'')),c=source?.context.training?.canvaCreation,tabId=a.canvaEditing.tabId,bridge=tools.browser.bridge;
+   const exercise=a.canvaEditing.exercise,expectedCriteria=exercise==='resize-move'?['heart-color','heart-visible','selection-bottom-right','selection-top-left']:['heart-visible'];
+   if(!source||!c||!bridge||source.pendingAction||!Number.isSafeInteger(tabId)||!Array.isArray(c.baselineTabIds)||c.baselineTabIds.includes(tabId)||!source.context.completedEffects?.some((e:any)=>e.tool==='browser.act'&&e.args?.action==='click'&&e.args?.role==='link'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)')||JSON.stringify([...a.criteria].sort())!==JSON.stringify(expectedCriteria))throw new Error('The heart lesson needs a uniquely created training whiteboard and its frozen criteria.');
+   const tabs=await bridge.request(c.profileId,'tabs',{},AbortSignal.timeout(10000));const newcomers=tabs.filter((t:any)=>{try{const u=new URL(t.url);return !c.baselineTabIds.includes(t.id)&&u.origin==='https://www.canva.com'&&/^\/design\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/edit\/?$/.test(u.pathname);}catch{return false;}});
+   if(newcomers.length!==1||newcomers[0].id!==tabId||!text.includes(newcomers[0].url))throw new Error('The training editor is missing, ambiguous, or not named in the task.');
+   canvaEditing={profileId:c.profileId,tabId,designUrl:newcomers[0].url,creationTaskId:source.id};
+   if(exercise==='resize-move'){
+    if(!/\b(?:smaller|shrink)\b/i.test(text)||!/\bright\b/i.test(text)||!text.includes('40')||!text.includes('10%'))throw new Error('Specify the frozen smaller and rightward movement criteria in the task.');
+    const signal=AbortSignal.timeout(15000),page=await bridge.request(c.profileId,'observe',{tabId},signal),top=await bridge.request(c.profileId,'element',{tabId,role:'button',name:'Resize selection from top left corner'},signal),bottom=await bridge.request(c.profileId,'element',{tabId,role:'button',name:'Resize selection from bottom right corner'},signal),shot=await bridge.request(c.profileId,'capture',{tabId},signal),geometry=canvaSelectionGeometry(top,bottom);
+    if(page.url!==canvaEditing.designUrl||shot.url!==page.url||!geometry||!Number.isFinite(shot.width)||!Number.isFinite(shot.height)||!/^\s*- image "(?:Bright red|Vivid red), Heart"$/m.test(String(page.snapshot||'')))throw new Error('Select the red training heart and inspect its unchanged editor before starting.');
+    canvaEditing.resizeMoveBaseline={...geometry,viewportWidth:shot.width,viewportHeight:shot.height};
+   }
+  }else if(lessonId==='lesson-08'&&a.environment==='live'){
+   const requested=a.canvaCreation,profileId=String(requested?.profileId||''),homeTabId=requested?.homeTabId;
+   if(!/^[0-9a-f-]{36}$/i.test(profileId)||!Number.isSafeInteger(homeTabId)||!text.includes('https://www.canva.com/')||!/whiteboard/i.test(text)||JSON.stringify(a.criteria)!==JSON.stringify(['new-design']))throw new Error('Canva creation requires its connected profile, observed home tab, and frozen new-design criterion.');
+   const profile=(await tools.browser.listProfiles()).find(p=>p.id===profileId&&p.paired&&p.connected),bridge=tools.browser.bridge;
+   if(!profile||!bridge)throw new Error('The Canva training profile is not connected.');
+   const tabs=await bridge.request(profileId,'tabs',{},AbortSignal.timeout(10000));const home=tabs.find((t:any)=>t.id===homeTabId);
+   let valid=false;try{const url=new URL(home?.url);valid=url.origin==='https://www.canva.com'&&url.pathname==='/';}catch{}
+   if(!valid)throw new Error('The isolated Canva home tab changed; inspect it again.');
+   canvaCreation={profileId,homeTabId,baselineTabIds:tabs.map((t:any)=>t.id).filter(Number.isSafeInteger)};
+  }
   if(lessonId==='lesson-10'&&a.environment==='fixture'){
    const url=String(a.fixtureUrl||''),message=String(a.fixtureMessage||''),match=url.match(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/muon-message-([a-f0-9]{32})$/),folder=path.resolve(os.tmpdir(),'MuonMessageLesson-'+(match?.[1]||'')),receipt=path.resolve(String(a.fixtureReceipt||'')),same=(x:string,y:string)=>process.platform==='win32'?x.toLowerCase()===y.toLowerCase():x===y;
    if(!match||!text.includes(url)||!message||message.length>500||/[\r\n]/.test(message)||!text.includes(message)||!same(receipt,path.join(folder,'sent.txt'))||JSON.stringify([...a.criteria].sort())!==JSON.stringify(['fixture-receipt','fixture-send']))throw new Error('The messaging fixture needs its exact local URL, message, receipt, and frozen criteria.');
@@ -255,13 +280,14 @@ async function dispatch(op:string,a:any={}){switch(op){
    const actual=await nativeCall('windows') as any[];if(!actual.some(w=>w.handle===v.handle&&w.pid===v.pid&&w.title===v.title))throw new Error('The visual training window changed; inspect it again.');
    visualFixture={handle:v.handle,pid:v.pid,title:v.title,receiptPath:receipt};
   }
-  const browser=await store.call('config',{key:'browser'}),training={runId:randomUUID(),lessonId,criteria:a.criteria,environment:a.environment,startedAt:new Date().toISOString(),...(trainingDocument?{trainingDocument}:{}),...(trainingFolder?{trainingFolder}:{}),...(fileCriteria?{fileCriteria}:{}),...(layoutWindows?{layoutWindows}:{}),...(visualFixture?{visualFixture}:{}),...(fixtureUrl?{fixtureUrl,fixtureMessage,fixtureReceipt}:{})};
+  const browser=await store.call('config',{key:'browser'}),training={runId:randomUUID(),lessonId,criteria:a.criteria,environment:a.environment,startedAt:new Date().toISOString(),...(trainingDocument?{trainingDocument}:{}),...(trainingFolder?{trainingFolder}:{}),...(fileCriteria?{fileCriteria}:{}),...(layoutWindows?{layoutWindows}:{}),...(visualFixture?{visualFixture}:{}),...(fixtureUrl?{fixtureUrl,fixtureMessage,fixtureReceipt}:{}),...(canvaCreation?{canvaCreation}:{}),...(canvaEditing?{canvaEditing}:{})};
   return (await brain.message(text,{browser,__training:training})).task||null;
  }
  case 'trainingAnswer':{const t=await brain.get(String(a.taskId||''));if(!t?.context.training)throw new Error('Not a training task');return brain.answer(a.taskId,a.questionId,a.value,'trainer');}
  case 'trainingGuidance':{if(!brain.current?.context.training)throw new Error('Not an active training task');return brain.message(String(a.text||''),{__trainerGuidance:true});}
  case 'trainingRetryResource':return brain.retryTrainingResource(String(a.taskId||''));
- case 'trainingInspect':{await brain.wait();const task=brain.current,allowed=['browser.observe','browser.element','browser.media','browser.capture','windows.inspect','windows.readControl','windows.monitors','screen.capture','files.inspect'];if(!task||task.id!==a.taskId||task.status!=='evaluating'||!task.context.training||!allowed.includes(a.tool))throw new Error('Independent inspection requires the current evaluating training task and a read-only tool');const signal=AbortSignal.timeout(30000);const result=await tools.run(a.tool,a.args||{},{taskId:task.id,signal,source:'agent',facts:{context:task.context},userAnswers:{},request:task.request,runId:task.context.training.runId,lessonId:task.context.training.lessonId},true);const id=randomUUID(),created=new Date().toISOString();await store.call('trainingEvidence',{id,taskId:task.id,created,tool:a.tool,content:JSON.parse(JSON.stringify(result,(key,value)=>key==='imageDataUrl'?undefined:value))});return {id,created,tool:a.tool,result};}
+ case 'trainingInspect':{await brain.wait();const task=brain.current,allowed=['browser.observe','browser.element','browser.media','browser.capture','windows.inspect','windows.readControl','windows.monitors','screen.capture','files.inspect'];if(!task||task.id!==a.taskId||!['paused','evaluating'].includes(task.status)||!task.context.training||!allowed.includes(a.tool))throw new Error('Independent inspection requires the current paused or evaluating training task and a read-only tool');const signal=AbortSignal.timeout(30000);const result=await tools.run(a.tool,a.args||{},{taskId:task.id,signal,source:'agent',facts:{context:task.context,pendingAction:task.pendingAction},userAnswers:{},request:task.request,runId:task.context.training.runId,lessonId:task.context.training.lessonId},true);const id=randomUUID(),created=new Date().toISOString();await store.call('trainingEvidence',{id,taskId:task.id,created,tool:a.tool,content:JSON.parse(JSON.stringify(result,(key,value)=>key==='imageDataUrl'?undefined:value))});return {id,created,tool:a.tool,result};}
+ case 'trainingBrowserTabs':return trainingBrowserTabs(tools.browser,String(a.origin||''),a.includeSubdomains===true);
  case 'trainingAssess':return brain.assessTraining(String(a.taskId||''),a.checks);
  case 'trainingExtract':return brain.extractCompletedTraining(String(a.taskId||''));
  case 'trainingEvents':return store.call('eventsPage',{taskId:String(a.taskId||''),after:a.after,limit:a.limit});

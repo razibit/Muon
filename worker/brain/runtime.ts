@@ -5,7 +5,7 @@ import {Planner,validateRoutedIntent} from './model';
 import {Task,Procedure,Frame,GraphNode,bind,readRef,accepts,validateBindings,validateGraph,validateQuestionAnswer,parseQuestionAnswer,testPredicate,graphSlice} from './graph';
 import {IntentEnvelope,CONTRACT_VERSION,goalKey,digest,permits,stableEvidence,failureFingerprint,strategyFingerprint} from './contracts';
 import {resolveResources} from './resources';
-import {verifyOutcome,sameObservedUrl,observedNavigationEffects} from './verification';
+import {verifyOutcome,sameObservedUrl,observedNavigationEffects,observedCanvaCreationEffects} from './verification';
 import {prepareReusableFrame,localContractCompatible,localBindingsAuthorized} from './local-contract';
 import {validateLessonEvidence,validateLessonEvidenceSet} from './training-evaluate';
 export type ToolContext={taskId:string;signal:AbortSignal;source:'agent';facts:Record<string,any>;userAnswers:Record<string,any>;request?:string;frameId?:string;nodeId?:string;procedureId?:string;procedureVersion?:number;runId?:string;lessonId?:string};
@@ -13,6 +13,12 @@ export type ToolSpec={name:string;description:string;effect:'read'|'write';param
 export interface ToolHost {catalog():Omit<ToolSpec,'execute'>[];run(name:string,args:any,context:ToolContext,readOnly:boolean):Promise<any>;startTask(taskId:string,onTakeover:()=>void,onInvalidated?:(toolPrefix:string,path?:string)=>void):Promise<void>;endTask(status?:string):Promise<void>;cancel():Promise<void>;close():Promise<void>;confirmBrowserProfile?(origin:string,profileId:string):Promise<any>;}
 const terminal=new Set(['completed','cancelled']);
 const fixtureTraining=(training:any)=>training?.environment==='fixture'||!!training?.visualFixture;
+/** A completed fill may be needed again only when a fresh field value changed. */
+export async function repeatedBrowserActionChanged(tool:string,args:any,inspect:(role:string,name:string)=>Promise<any>){
+ if(tool==='browser.select')return true;
+ if(tool!=='browser.act'||args?.action!=='fill'||typeof args.role!=='string'||typeof args.name!=='string'||typeof args.value!=='string')return false;
+ const element=await inspect(args.role,args.name);return element?.disabled===false&&typeof element.value==='string'&&element.value!==args.value;
+}
 // Older workers journaled browser.connect before checking whether a paired
 // profile was connected. This exact error arose before any page was touched.
 function knownPreDispatchBrowserFailure(task:Task){return task.pendingAction?.tool==='browser.connect'&&/^The .+ browser profile is not connected\. Open that profile and check the Muon extension\.$/.test(task.error||'');}
@@ -242,7 +248,7 @@ export class Runtime {
   await this.timing(taskId,'register',phase);
  }
  private scope(frame:Frame){return {evidence:frame.evidence||{},memory:this.active!.context.memoryValues||{},inputs:frame.inputs,locals:frame.locals,context:this.active!.context};}
- private context(signal:AbortSignal):ToolContext{return {taskId:this.active!.id,signal,source:'agent',facts:{context:this.active!.context},userAnswers:this.active!.context.userAnswers||{},request:this.active!.request,runId:this.active!.context.training?.runId,lessonId:this.active!.context.training?.lessonId};}
+ private context(signal:AbortSignal):ToolContext{return {taskId:this.active!.id,signal,source:'agent',facts:{context:this.active!.context,pendingAction:this.active!.pendingAction},userAnswers:this.active!.context.userAnswers||{},request:this.active!.request,runId:this.active!.context.training?.runId,lessonId:this.active!.context.training?.lessonId};}
  private references(value:any):string[]{
   if(!value||typeof value!=='object')return [];if(Array.isArray(value))return value.flatMap(v=>this.references(v));
   return Object.entries(value).flatMap(([k,v])=>((k==='$ref'||k==='ref')&&typeof v==='string'&&v.startsWith('locals.'))?[v.split('.')[1]]:this.references(v));
@@ -354,7 +360,11 @@ export class Runtime {
      if(task.intent?.goal&&!permits(task.intent.goal.permittedTools,node.tool)&&!(task.recovery&&spec?.effect==='read'))throw Object.assign(new Error('Operation exceeds the requested scope: '+node.tool),{notDispatched:true});
      if(node.kind==='action'){
       if(task.pendingAction)throw new Error('Inspect the uncertain action before dispatching another effect');
-      if((task.recovery||task.context.training?.reassessing)&&(task.context.completedEffects||[]).some((e:any)=>e.tool===node.tool&&digest(e.args)===digest(args)))throw Object.assign(new Error('This effect already completed; reuse its result and inspect its outcome'),{notDispatched:true});
+      if((task.recovery||task.context.training?.reassessing)&&(task.context.completedEffects||[]).some((e:any)=>e.tool===node.tool&&digest(e.args)===digest(args))){
+       let changed=false;try{changed=await repeatedBrowserActionChanged(node.tool,args,(role,name)=>this.tools.run('browser.element',{role,name},this.context(signal),true));}catch(e){if(signal.aborted)throw e;}
+       if(!changed)throw Object.assign(new Error('This effect already completed; reuse its result and inspect its outcome'),{notDispatched:true});
+       await this.save('recovery.changed-target',{...span,tool:node.tool});
+      }
       if(node.tool==='apps.launch'&&task.resources?.some(r=>r.kind==='application')&&!task.resources.some(r=>r.kind==='application'&&r.value.target===args.target))throw Object.assign(new Error('Launch target does not match the selected application identity'),{notDispatched:true});
       // A learned child sometimes repeats its parent's exact navigation. Reuse
       // only that same ancestor node after independently checking the current tab.
@@ -366,12 +376,18 @@ export class Runtime {
       }
      }
      if(node.kind==='action'){this.historical(frame,node.args);delete task.context.pendingFrame;task.pendingAction={nodeId:node.id,frameId:frame.id,tool:node.tool,args,at:new Date().toISOString(),...(node.reconciliation?{reconciliation:{...node.reconciliation,args:bind(node.reconciliation.args,scope)}}:{})};await this.save('action.dispatched',task.pendingAction);}
-     const actionStarted=Date.now(),value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:scope,userAnswers:task.context.userAnswers||{},request:task.request,...span,runId:task.context.training?.runId,lessonId:task.context.training?.lessonId},node.kind==='observe');this.check(signal);
+     const actionStarted=Date.now(),value=await this.tools.run(node.tool,args,{taskId:task.id,signal,source:'agent',facts:{...scope,pendingAction:task.pendingAction},userAnswers:task.context.userAnswers||{},request:task.request,...span,runId:task.context.training?.runId,lessonId:task.context.training?.lessonId},node.kind==='observe');this.check(signal);
      if(task.timings.firstUsefulActionMs===undefined&&node.kind==='action'&&!['browser.connect','browser.select','windows.focus'].includes(node.tool)){task.timings.firstUsefulActionMs=actionStarted-Date.parse(task.createdAt)+(task.timings.routingMs||0);await this.save('timing.first-useful-action',{...span,tool:node.tool,startedAt:new Date(actionStarted).toISOString(),latencyMs:task.timings.firstUsefulActionMs});}
      frame.locals[node.output]=value;if(node.kind==='action')task.pendingAction=null;frame.nodeId=node.next!;
      frame.evidence[node.output]={nodeId:node.id,kind:node.kind,...(node.kind==='observe'?{observedStep:task.steps}:{})};
      if(node.kind==='observe'&&node.tool==='browser.observe'&&value?.securityChallenge===true){frame.nodeId=node.id;frame.visits[node.id]=Math.max(0,(frame.visits[node.id]||1)-1);if(task.context.training){task.status='blocked';task.error='The website requires a security verification. The lesson is saved until access is available.';await this.save('browser.challenge',{...span});this.emit('status',{taskId:task.id,text:task.status});return;}await this.requestHelp('The website requires a security verification. Complete it in the browser, then choose Done so I can inspect the page again.','manual_action');return;}
-     if(node.kind==='observe'&&node.tool==='browser.observe'){const ids=observedNavigationEffects(task,frame.id,task.steps,value);if(ids.length){task.context.unverified=(task.context.unverified||[]).filter((e:any)=>!ids.includes(e.id));task.context.effectEvidence=[...(task.context.effectEvidence||[]),{kind:'navigation',frameId:frame.id,observationNode:node.id,step:task.steps,url:value.url,effectIds:ids}];await this.save('navigation.verified',{...span,url:value.url,effectIds:ids});}}
+     if(node.kind==='observe'&&node.tool==='browser.observe'){
+      const ids=observedNavigationEffects(task,frame.id,task.steps,value);if(ids.length){task.context.unverified=(task.context.unverified||[]).filter((e:any)=>!ids.includes(e.id));task.context.effectEvidence=[...(task.context.effectEvidence||[]),{kind:'navigation',frameId:frame.id,observationNode:node.id,step:task.steps,url:value.url,effectIds:ids}];await this.save('navigation.verified',{...span,url:value.url,effectIds:ids});}
+      if(task.context.training?.canvaCreation&&(task.context.unverified||[]).some((e:any)=>e.tool==='browser.act'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)')){
+       const tabs=await this.tools.run('browser.tabs',{},this.context(signal),true),created=observedCanvaCreationEffects(task,task.steps,value,tabs);
+       if(created.length){task.context.unverified=(task.context.unverified||[]).filter((e:any)=>!created.includes(e.id));task.context.effectEvidence=[...(task.context.effectEvidence||[]),{kind:'new-editor',frameId:frame.id,observationNode:node.id,step:task.steps,url:value.url,effectIds:created}];await this.save('training.canva-creation.verified',{...span,tabId:value.tabId,effectIds:created});}
+      }
+     }
      if(node.kind==='action'){const effect={id:randomUUID(),nodeId:node.id,frameId:frame.id,step:task.steps,tool:node.tool,args};task.context.completedEffects=[...(task.context.completedEffects||[]),effect];if(value?.verified!==true)task.context.unverified=[...(task.context.unverified||[]),effect];}
     }
     await this.save('node.completed',{...span,latencyMs:Math.round(performance.now()-nodeStarted)});
@@ -409,7 +425,11 @@ export class Runtime {
   if(restoreOutput&&!proposal.procedure.outputs.some(p=>p.name==='replacement'))throw new Error('Repair did not preserve the required output contract');
   if(node.kind==='branch'&&!proposal.procedure.outputs.some(p=>p.name==='decision'&&p.type==='boolean'))throw new Error('Repair did not preserve the branch decision');
   // The replaced node becomes a version-pinned call in a NEW task-local graph revision.
-  const original=frame.procedure;const branchId='repair_'+randomUUID().replace(/-/g,'').slice(0,12);const replacement:any={id:node.id,label:node.label,kind:'call',procedureId:proposal.procedure.id,version:proposal.procedure.version,args:this.gapInputs(frame,proposal.inputs),output:'output' in node?node.output:'repairResult',next:node.kind==='branch'?branchId:node.next,maxVisits:Math.max(node.maxVisits,2),...(restoreOutput?{resultPath:'replacement'}:{})};
+  const original=frame.procedure;const branchId='repair_'+randomUUID().replace(/-/g,'').slice(0,12);
+  // A learn node writes the named value itself. If the learned procedure has
+  // exactly that single named output, do not wrap it a second time in locals.
+  const learnPath=node.kind==='learn'&&proposal.procedure.outputs.length===1&&proposal.procedure.outputs[0].name===node.output?node.output:undefined;
+  const replacement:any={id:node.id,label:node.label,kind:'call',procedureId:proposal.procedure.id,version:proposal.procedure.version,args:this.gapInputs(frame,proposal.inputs),output:'output' in node?node.output:'repairResult',next:node.kind==='branch'?branchId:node.next,maxVisits:Math.max(node.maxVisits,2),...(restoreOutput?{resultPath:'replacement'}:learnPath?{resultPath:learnPath}:{})};
   const latest=await this.store.call<number>('latestVersion',{id:original.id});
   const nodes=original.nodes.map(n=>n.id===node.id?replacement:n);if(node.kind==='branch')nodes.push({id:branchId,label:node.label,kind:'branch',condition:{ref:'locals.repairResult.decision',op:'truthy'},next:node.next,otherwise:node.otherwise,maxVisits:node.maxVisits});
   const revised=validateGraph({...original,version:Math.max(latest,original.version)+1,origin:'repaired',status:'candidate',nodes});
@@ -486,7 +506,7 @@ export class Runtime {
   if(!Array.isArray(checks)||checks.length!==training.criteria.length)throw new Error('Assess every frozen criterion exactly once');
   const seen=new Set<string>(),after=Date.parse(training.evaluatingAt),evidenceByCriterion:Record<string,any>={};
   for(const c of checks){if(!c||typeof c.id!=='string'||!training.criteria.includes(c.id)||seen.has(c.id)||typeof c.passed!=='boolean'||!['browser','window','screenshot','file','fixture'].includes(c.source)||typeof c.reference!=='string'||!c.reference.trim()||c.reference.length>2000||typeof c.evidenceId!=='string')throw new Error('Assessment needs fresh, referenced evidence for every criterion');if(training.environment==='live'&&c.source==='fixture')throw new Error('Fixture evidence cannot establish a live lesson');const evidence=await this.store.call<any>('trainingEvidenceGet',{id:c.evidenceId,taskId:t.id});if(!evidence||Date.parse(evidence.created)<after)throw new Error('Assessment needs fresh, referenced evidence for every criterion');const categories:Record<string,string[]>={browser:['browser.observe','browser.element','browser.media'],window:['windows.inspect','windows.readControl','windows.monitors'],screenshot:['browser.capture','screen.capture'],file:['files.inspect'],fixture:['test.observe']};if(!categories[c.source].includes(evidence.tool))throw new Error('Assessment source does not match its independent evidence');if(c.passed&&(training.environment==='live'||training.lessonId==='lesson-10'&&training.environment==='fixture')&&!validateLessonEvidence(t,c.id,evidence))throw new Error('The independent evidence does not satisfy '+c.id);evidenceByCriterion[c.id]=evidence;seen.add(c.id);}
-  if(training.environment==='live'&&checks.every((c:any)=>c.passed)&&!validateLessonEvidenceSet(t,evidenceByCriterion))throw new Error('The independent observations refer to different windows.');
+  if(training.environment==='live'&&checks.every((c:any)=>c.passed)&&!validateLessonEvidenceSet(t,evidenceByCriterion))throw new Error('The independent observations do not jointly satisfy the frozen lesson criteria.');
   const assessment={id:randomUUID(),runId:training.runId,lessonId:training.lessonId,at:new Date().toISOString(),passed:checks.every(c=>c.passed),checks};
   if(assessment.passed){const live=training.environment==='live'&&!fixtureTraining(training),frames:Frame[]=t.context.completedGraphs||[],extracted=live?await this.extractTrainingFrames(t,assessment.id):[];training.extractedProcedures=extracted;const started=Date.parse(training.startedAt||t.createdAt);if(Number.isFinite(started))t.timings.totalVerifiedMs=Math.max(0,Date.now()-started);t.status='completed';t.error=null;t.updatedAt=new Date().toISOString();const initial=t.context.initial;await this.store.call('finishTraining',{task:t,assessment,procedures:live?[...frames.map((f:Frame)=>({id:f.procedure.id,version:f.procedure.version})),...extracted]:[],binding:live&&initial?{request:t.context.requestKey||requestKey(t.request,{}),...initial}:null});}
   else{const completed=t.context.completedGraphs||[],root=completed.pop();if(!root)throw new Error('Training checkpoint is missing its root frame');t.frames=[root];t.outcomes=[];t.result=null;t.status='paused';t.error='Independent assessment failed; resume to inspect and correct the current result.';training.failedAssessment=checks.filter(c=>!c.passed).map(c=>c.id+': '+c.reference).join('; ');training.reassessing=true;t.updatedAt=new Date().toISOString();await this.store.call('trainingAssessment',{taskId:t.id,assessment});await this.store.call('saveTask',{task:t,event:{kind:'training.assessment.failed',data:{assessmentId:assessment.id}}});}
@@ -513,6 +533,12 @@ export class Runtime {
   this.invalidate();if(knownPreDispatchBrowserFailure(t)){t.context.browserDeferredConnection={nodeId:t.pendingAction!.nodeId};t.pendingAction=null;}t.error=null;if(t.question){t.status='waiting';await this.save();this.emit('question',t.question);return t;}
   t.status='running';await this.save('task.resumed');if(epoch!==this.epoch)throw new Error('Task cancelled before continuing');this.launch(async signal=>{
    const previousResources=this.resourceKey();if(!await this.prepareResources(signal))return;
+   // A newly created editor may already have satisfied the outcome before a
+   // restart. Reconcile its earlier click from fresh tab evidence, without
+   // asking a model to repeat the creation action.
+   if(!t.pendingAction&&t.context.training?.canvaCreation&&(t.context.unverified||[]).some((e:any)=>e.tool==='browser.act'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)')){
+    try{const observation=await this.tools.run('browser.observe',{},this.context(signal),true),tabs=await this.tools.run('browser.tabs',{},this.context(signal),true),created=observedCanvaCreationEffects(t,t.steps+1,observation,tabs);if(created.length){t.context.unverified=(t.context.unverified||[]).filter((e:any)=>!created.includes(e.id));t.context.effectEvidence=[...(t.context.effectEvidence||[]),{kind:'new-editor',step:t.steps+1,url:observation.url,effectIds:created}];await this.save('training.canva-creation.verified',{tabId:observation.tabId,effectIds:created,restarted:true});}}catch(e){if(signal.aborted)throw e;}
+   }
    if(t.context.training?.failedAssessment){const feedback=t.context.training.failedAssessment;await this.replanRemaining('Independent training assessment failed: '+feedback+'. Inspect the current result and correct it without replaying completed effects.',signal);delete t.context.training.failedAssessment;}
    else if(!t.pendingAction&&t.frames.length&&previousResources!==this.resourceKey())await this.replanRemaining('An observed resource binding changed. Rebuild all dependent remaining paths and identities without replaying completed work.',signal);
    if(t.pendingAction&&!await this.reconcilePending(signal)){await this.requestHelp('An interrupted action has an uncertain result. Inspect the affected resource and tell me what changed before I continue.','manual_action');return;}

@@ -3,9 +3,13 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import {preflightBrain,DatabaseGuard} from './database-guard';
 fs.mkdirSync(path.dirname(workerData.file),{recursive:true});
 const existingBrain=fs.existsSync(workerData.file)&&fs.statSync(workerData.file).size>0;
+preflightBrain(workerData.file);
+const identityHandle=existingBrain?fs.openSync(workerData.file,'r'):undefined;
 const db=new DatabaseSync(workerData.file);
+const guard=new DatabaseGuard(workerData.file,db,identityHandle);guard.check();
 // Do not initialize schemas or write recovery state into a damaged brain.
 if(existingBrain){const check=db.prepare('PRAGMA quick_check(1)').get() as any;const result=String(check?.quick_check||'');if(result!=='ok'){db.close();throw new Error('Brain database integrity check failed; the existing file was preserved.');}}
 db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;
@@ -118,8 +122,8 @@ const ops:Record<string,(a:any)=>any>={
  config:a=>{const r=get('SELECT value FROM config WHERE key=?',a.key);return r?JSON.parse(r.value):null;},
  setConfig:a=>{run('INSERT OR REPLACE INTO config VALUES(?,?)',a.key,JSON.stringify(a.value));return true;},
  integrity:()=>get('PRAGMA quick_check'),
- close:()=>{db.close();return true;}
+ close:()=>{db.close();guard.close();return true;}
 };
 installMemory(db,ops);
-parentPort!.on('message',({id,op,args})=>{try{if(!ops[op])throw new Error('Unknown storage operation');parentPort!.postMessage({id,result:ops[op](args||{})});}catch(e:any){parentPort!.postMessage({id,error:e.message,notDispatched:e.notDispatched===true});}});
+parentPort!.on('message',({id,op,args})=>{try{guard.check();if(!ops[op])throw new Error('Unknown storage operation');parentPort!.postMessage({id,result:ops[op](args||{})});}catch(e:any){parentPort!.postMessage({id,error:e.message,notDispatched:e.notDispatched===true});}});
 parentPort!.postMessage({ready:true});

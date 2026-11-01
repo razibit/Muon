@@ -1,12 +1,74 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {groundExplicitUrl,validateMediaOutcome,validateGoalVerifications,validateResourceTypes,validateRoutedIntent,plannerTools,validateAskNode,validateRequiredToolArgs}=require('../dist/worker/brain/model.cjs');
-const {guardMessagingTraining,guardDocumentTraining,guardFileTraining,guardLayoutTraining,guardVisualTraining}=require('../dist/worker/brain/tools.cjs');
+const {guardMessagingTraining,guardDocumentTraining,guardFileTraining,guardLayoutTraining,guardVisualTraining,guardCanvaTraining,boundBrowserProfile,selectBoundBrowserTab,restoreBrowserCheckpoint}=require('../dist/worker/brain/tools.cjs');
 const {deriveLocalContract,prepareReusableFrame,localContractCompatible,localBindingsAuthorized}=require('../dist/worker/brain/local-contract.cjs');
 const {validateGraph,validateDataflow}=require('../dist/worker/brain/graph.cjs');
-const {appIdentityTerms,exactAppMatch,resolveResources,folderIdentityTerms}=require('../dist/worker/brain/resources.cjs');
-const {evaluateGrid,validateLessonEvidence,validateLessonEvidenceSet}=require('../dist/worker/brain/training-evaluate.cjs');
-const {sameObservedUrl,observedNavigationEffects}=require('../dist/worker/brain/verification.cjs');
+const {appIdentityTerms,exactAppMatch,resolveResources,folderIdentityTerms,explicitBrowserProfile}=require('../dist/worker/brain/resources.cjs');
+const {evaluateGrid,validateLessonEvidence,validateLessonEvidenceSet,canvaSelectionGeometry}=require('../dist/worker/brain/training-evaluate.cjs');
+const {sameObservedUrl,observedNavigationEffects,observedCanvaCreationEffects}=require('../dist/worker/brain/verification.cjs');
+
+test('a named browser profile is resolved before opening and cannot be replaced by a fresh profile',async()=>{
+ const profiles=[{id:'old',name:'hi',channel:'chrome',connected:false},{id:'hey',name:'hey',channel:'chrome',connected:true},{id:'hi',name:'hi',channel:'chrome',connected:true}];
+ const task={id:'t',request:'In Chrome profile hey, open https://example.com/',context:{},intent:{goal:{resources:[{id:'browser',kind:'browser',query:'Chrome profile hey',include:[],exclude:[]}],outcomes:[]}}};
+ const tools={run:async(name)=>{assert.equal(name,'browser.profiles');return {profiles};}},store={call:async()=>{throw new Error('unexpected memory lookup');}};
+ await resolveResources(task,tools,store,new AbortController().signal);
+ assert.equal(task.context.resolvedBrowserProfileId,'hey');assert.equal(task.context.resources.browser.value.id,'hey');
+ const ctx={facts:{context:task.context},request:task.request};assert.equal(boundBrowserProfile({requireExisting:false},ctx),'hey');
+ assert.throws(()=>boundBrowserProfile({profileId:'hi'},ctx),e=>e.notDispatched);
+ assert.throws(()=>boundBrowserProfile({}, {facts:{context:{}},request:task.request}),e=>e.notDispatched);
+ assert.equal(boundBrowserProfile({requireExisting:false},{facts:{context:{}},request:'Open a public page'}),undefined);
+ assert.equal(explicitBrowserProfile('Chrome profile hey','Open in Chrome profile hi'),undefined);
+ assert.deepEqual(explicitBrowserProfile('Chrome','Open in Chrome profile hey',['hey']),{name:'hey',channel:'chrome'});
+ const unavailable=structuredClone(task);unavailable.context={};unavailable.request='Open in Chrome profile missing';unavailable.intent.goal.resources[0].query='Chrome profile missing';
+ await assert.rejects(resolveResources(unavailable,tools,store,new AbortController().signal),e=>e.code==='RESOURCE_REQUIRED'&&e.notDispatched);
+ const duplicate=structuredClone(task);duplicate.context={};duplicate.request='Open in Chrome profile hi';duplicate.intent.goal.resources[0].query='Chrome profile hi';await resolveResources(duplicate,tools,store,new AbortController().signal);assert.equal(duplicate.context.resolvedBrowserProfileId,'hi');
+ const included=structuredClone(task);included.context={};included.intent.goal.resources[0].query='Chrome';included.intent.goal.resources[0].include=['hey'];await resolveResources(included,tools,store,new AbortController().signal);assert.equal(included.context.resolvedBrowserProfileId,'hey');
+});
+test('Canva creation can only click the new-whiteboard control in the designated profile',async()=>{
+ const c={profileId:'hey',homeTabId:11,baselineTabIds:[10,11]},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-08',environment:'live',canvaCreation:c}}}},browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:11},observe:async()=>({url:'https://www.canva.com/'}),tabs:async()=>({tabs:[{id:10},{id:12}]})};
+ const create={role:'link',name:'Whiteboard Create new (opens in a new tab or window)',action:'click'};
+ await guardCanvaTraining('browser.open',{url:'https://www.canva.com/'},ctx,browser,'write');await guardCanvaTraining('browser.act',create,ctx,browser,'write');await guardCanvaTraining('browser.select',{tabId:12,profileId:'hey'},ctx,browser,'write');
+ const byIndex={index:1};await guardCanvaTraining('browser.select',byIndex,ctx,browser,'write');assert.deepEqual(byIndex,{tabId:12});
+ for(const [tool,args,view] of [['browser.select',{tabId:10},browser],['browser.select',{index:0},browser],['browser.act',{...create,name:'Meta'},browser],['browser.run',{},browser],['screen.input',{},browser],['browser.act',create,{...browser,sessionInfo:{...browser.sessionInfo,tabId:10}}],['browser.act',create,{...browser,sessionInfo:{...browser.sessionInfo,profileId:'hi'}}],['browser.act',create,{...browser,observe:async()=>({url:'https://www.canva.com/design/existing/edit'})}]])await assert.rejects(guardCanvaTraining(tool,args,ctx,view,'write'),e=>e.notDispatched);
+ const task={context:{training:{lessonId:'lesson-08',canvaCreation:c}}},result={url:'https://www.canva.com/design/new-id/edit-key/edit',profileId:'hey',tabId:12};
+ assert.equal(validateLessonEvidence(task,'new-design',{tool:'browser.observe',content:result}),true);
+ for(const patch of [{tabId:10},{profileId:'hi'},{url:'https://www.canva.com/'},{securityChallenge:true}])assert.equal(validateLessonEvidence(task,'new-design',{tool:'browser.observe',content:{...result,...patch}}),false);
+ task.context.unverified=[{id:'click',step:3,tool:'browser.act',args:create}];const tabs={tabs:[{id:12,profileId:'hey',url:result.url}]};assert.deepEqual(observedCanvaCreationEffects(task,4,result,tabs),['click']);
+ assert.deepEqual(observedCanvaCreationEffects(task,3,result,tabs),[]);assert.deepEqual(observedCanvaCreationEffects(task,4,{...result,tabId:10},tabs),[]);assert.deepEqual(observedCanvaCreationEffects(task,4,result,{tabs:[...tabs.tabs,{id:13,profileId:'hey',url:result.url}]}),[]);
+});
+test('Canva drawing stays in the new editor and pointer input stays inside its canvas',async()=>{
+ const designUrl='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl},capture={captureId:'capture',tabId:12,url:designUrl,width:1000,height:1000},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',training:{lessonId:'lesson-08',environment:'live',canvaEditing:editing,canvaCapture:capture}}}},browser={sessionInfo:{mode:'muon',profileId:'hey',tabId:12},observe:async()=>({url:designUrl}),element:async({role})=>({bounds:role==='main'?{x:100,y:100,width:800,height:800}:{x:0,y:100,width:99,height:800}})};
+ await guardCanvaTraining('browser.select',{tabId:12},ctx,browser,'write');await guardCanvaTraining('browser.act',{action:'click',role:'tab',name:'Elements'},ctx,browser,'write');await guardCanvaTraining('browser.pointer',{captureId:'capture',action:'click',points:[{x:500,y:500}]},ctx,browser,'write');
+ await guardCanvaTraining('browser.pointer',{captureId:'capture',action:'click',points:[{x:50,y:500}]},ctx,browser,'write');await assert.rejects(guardCanvaTraining('browser.pointer',{captureId:'capture',action:'drag',points:[{x:50,y:500},{x:500,y:500}]},ctx,browser,'write'),e=>e.notDispatched);
+ for(const [tool,args,view] of [['browser.select',{tabId:10},browser],['browser.act',{action:'click',role:'button',name:'Share'},browser],['browser.run',{},browser],['browser.pointer',{captureId:'capture',action:'click',points:[{x:20,y:20}]},browser],['browser.pointer',{captureId:'stale',action:'click',points:[{x:500,y:500}]},browser],['browser.act',{action:'click',role:'button',name:'Draw'},{...browser,observe:async()=>({url:'https://www.canva.com/design/old/key/edit'})}]])await assert.rejects(guardCanvaTraining(tool,args,ctx,view,'write'),e=>e.notDispatched);
+ const task={context:{training:{lessonId:'lesson-08',canvaEditing:editing}}},evidence={tool:'browser.capture',content:{...capture}};assert.equal(validateLessonEvidence(task,'heart-visible',evidence),true);assert.equal(validateLessonEvidence(task,'heart-visible',{...evidence,content:{...capture,tabId:10}}),false);
+});
+test('Canva resize assessment requires smaller geometry, rightward movement, color and the same viewport',()=>{
+ const url='https://www.canva.com/design/new/key/edit',editing={profileId:'hey',tabId:12,designUrl:url,resizeMoveBaseline:{x:100,y:100,width:200,height:200,centerX:200,centerY:200,viewportWidth:1000,viewportHeight:700}},task={context:{training:{lessonId:'lesson-08',canvaEditing:editing}}};
+ const corner=(name,x,y)=>({tool:'browser.element',content:{role:'button',name,disabled:false,url,bounds:{x:x-5,y:y-5,width:10,height:10},observedAt:1000}});
+ const top=corner('Resize selection from top left corner',175,110),bottom=corner('Resize selection from bottom right corner',325,260),shot={tool:'browser.capture',content:{tabId:12,url,width:1000,height:700,observedAt:1001}},color={tool:'browser.observe',content:{profileId:'hey',tabId:12,url,securityChallenge:false,observedAt:1002,snapshot:'- button "Current color Bright red"\n- image "Vivid red, Heart"'}};
+ const evidence={'selection-top-left':top,'selection-bottom-right':bottom,'heart-visible':shot,'heart-color':color};
+ for(const [criterion,item] of Object.entries(evidence))assert.equal(validateLessonEvidence(task,criterion,item),true,criterion);
+ assert.deepEqual(canvaSelectionGeometry(top.content,bottom.content),{x:175,y:110,width:150,height:150,centerX:250,centerY:185});assert.equal(validateLessonEvidenceSet(task,evidence),true);
+ assert.equal(validateLessonEvidenceSet(task,{...evidence,'selection-bottom-right':corner('Resize selection from bottom right corner',375,310)}),false);
+ assert.equal(validateLessonEvidenceSet(task,{...evidence,'selection-top-left':corner('Resize selection from top left corner',100,110),'selection-bottom-right':corner('Resize selection from bottom right corner',250,260)}),false);
+ assert.equal(validateLessonEvidenceSet(task,{...evidence,'heart-visible':{...shot,content:{...shot.content,width:900}}}),false);
+ assert.equal(validateLessonEvidence(task,'heart-color',{...color,content:{...color.content,snapshot:'- image "Blue, Heart"'}}),false);
+ assert.equal(validateLessonEvidence(task,'selection-top-left',{...top,content:{...top.content,url:'https://www.canva.com/design/old/key/edit'}}),false);
+});
+test('selecting a named profile tab connects that paired profile without opening or focusing a tab',async()=>{
+ const calls=[],browser={sessionInfo:{mode:'',profileId:''},listProfiles:async()=>[{id:'hey',paired:true,connected:true,channel:'chrome'}],connect:async(...args)=>{calls.push(['connect',args[3].profileId]);browser.sessionInfo={mode:'muon',profileId:'hey'};},tabs:async()=>({tabs:[{id:11}]}),select:async(_i,_s,id,profile)=>{calls.push(['select',id,profile]);return {tabId:id};}},ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey'}}};
+ assert.equal((await selectBoundBrowserTab(browser,{tabId:11},ctx)).tabId,11);assert.deepEqual(calls,[['connect','hey'],['select',11,'hey']]);
+ await assert.rejects(selectBoundBrowserTab(browser,{tabId:12},ctx),e=>e.notDispatched);await assert.rejects(selectBoundBrowserTab(browser,{tabId:11,profileId:'hi'},ctx),e=>e.notDispatched);
+});
+test('a browser checkpoint restores only its last unambiguous tab after a restart',async()=>{
+ const browser={sessionInfo:{connected:false,mode:'',profileId:''},listProfiles:async()=>[{id:'hey',paired:true,connected:true,channel:'chrome'}],connect:async()=>{browser.sessionInfo={connected:true,mode:'muon',profileId:'hey'};},tabs:async()=>({tabs:[{id:11}]}),select:async(_i,_s,id,profile)=>({tabId:id,profileId:profile})};
+ const ctx={signal:new AbortController().signal,facts:{context:{resolvedBrowserProfileId:'hey',completedEffects:[{tool:'browser.select',args:{profileId:'hey',tabId:11}}]}}};
+ assert.deepEqual(await restoreBrowserCheckpoint(browser,ctx),{profileId:'hey',tabId:11});assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
+ browser.sessionInfo={connected:false,mode:'',profileId:''};ctx.facts.pendingAction={tool:'browser.open'};assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
+ delete ctx.facts.pendingAction;ctx.facts.context.completedEffects.push({tool:'browser.navigate',args:{url:'https://example.com/'}});assert.equal(await restoreBrowserCheckpoint(browser,ctx),null);
+});
 
 test('a passing playback assessment cannot override paused, ad, wrong ID or missing mute evidence',()=>{
  const task={request:'Open https://www.youtube.com/watch?v=abc',context:{training:{lessonId:'lesson-02'}},intent:{goal:{outcomes:['videoId','title','channel'].map((field,i)=>({check:{tool:'browser.media',field,op:'equals',value:['abc','Title','Channel'][i]}}))}}};
@@ -83,6 +145,10 @@ test('media goals must prove the requested conditions with real output fields',(
  const p=validateGraph({id:'goal-check',version:1,title:'Check',description:'Check',inputs:[],outputs:[],entry:'sample',nodes:[{id:'sample',kind:'observe',label:'Sample',tool:'browser.media',args:{},output:'media',next:'check'},{id:'check',kind:'verify',label:'Check',condition:{ref:'locals.media.muted',op:'equals',value:true},message:'not muted',outcomeId:'playback',next:'done'},{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]});
  assert.throws(()=>validateGoalVerifications(p,{outcomes:[{id:'playback',check:{tool:'browser.media',field:'playing',op:'equals',value:true}}]}),/exact immutable check/);
 });
+test('verification accepts an input-bound value only when it equals the immutable goal',()=>{
+ const p=validateGraph({id:'bound-check',version:1,title:'Check URL',description:'Check the exact requested URL',inputs:[{name:'url',type:'string',description:'Requested URL'}],outputs:[],entry:'observe',nodes:[{id:'observe',kind:'observe',label:'Observe',tool:'browser.observe',args:{},output:'page',next:'check'},{id:'check',kind:'verify',label:'Check',condition:{ref:'locals.page.url',op:'equals',value:{$ref:'inputs.url'}},message:'wrong URL',outcomeId:'url',next:'done'},{id:'done',kind:'return',label:'Done',values:{},summary:'Done'}]});const goal={outcomes:[{id:'url',check:{tool:'browser.observe',field:'url',op:'equals',value:'https://example.com/'}}]};
+ assert.doesNotThrow(()=>validateGoalVerifications(p,goal,{url:'https://example.com/'}));assert.throws(()=>validateGoalVerifications(p,goal,{url:'https://other.example/'}),/exact immutable check/);assert.throws(()=>validateGoalVerifications(p,goal,{}),/exact immutable check/);
+});
 
 test('grid evidence requires all 25 distinct objects at the correct size and gap',()=>{
  const spec={rows:5,columns:5,originX:100,originY:200,width:20,height:20,gapX:50,gapY:50,tolerance:1};const objects=Array.from({length:25},(_,i)=>({x:100+(i%5)*70,y:200+Math.floor(i/5)*70,width:20,height:20}));
@@ -117,6 +183,18 @@ test('a state goal cannot use a write action as its verification source',()=>{
  assert.throws(()=>validateRoutedIntent(intent,tools),/read-only/);
  intent.goal.outcomes[0].check.tool='windows.readControl';assert.doesNotThrow(()=>validateRoutedIntent(intent,tools));
  intent.goal.permittedTools=['windows.control'];assert.throws(()=>validateRoutedIntent(intent,tools),/permittedTools/);
+});
+test('routed goals reject missing state checks and duplicate outcome IDs before any action',()=>{
+ const intent={kind:'task',reply:'',request:'Check a page',contextDependent:false,corrections:[],goal:{objective:'Check a page',resources:[],outcomes:[{id:'url',description:'URL',kind:'state'}],permittedTools:['browser.observe']}};
+ const tools=[{name:'browser.observe',effect:'read',outputSchema:{properties:{url:{type:'string'}}}}];
+ assert.throws(()=>validateRoutedIntent(intent,tools),/needs its own/);
+ intent.goal.outcomes[0].check={tool:'browser.observe',field:'url',op:'contains',value:'example.com'};intent.goal.outcomes.push({...intent.goal.outcomes[0]});
+ assert.throws(()=>validateRoutedIntent(intent,tools),/distinct ID/);intent.goal.outcomes[1].id='second';assert.doesNotThrow(()=>validateRoutedIntent(intent,tools));
+ intent.goal.outcomes=[{id:'url',description:'URL contains example.com',kind:'information'}];assert.throws(()=>validateRoutedIntent(intent,tools),/specified value condition/);
+});
+test('a tab list cannot be routed as a scalar page URL observation',()=>{
+ const intent={kind:'task',reply:'',request:'Open the page',contextDependent:false,corrections:[],goal:{objective:'Open the page',resources:[],outcomes:[{id:'url',description:'Exact URL',kind:'state',check:{tool:'browser.tabs',field:'url',op:'equals',value:'https://example.com/'}}],permittedTools:['browser.tabs','browser.observe']}};
+ const tools=['browser.tabs','browser.observe'].map(name=>({name,effect:'read',...toolSchemas(name,{})}));assert.throws(()=>validateRoutedIntent(intent,tools),/browser\.tabs has no output field url/);intent.goal.outcomes[0].check.tool='browser.observe';assert.doesNotThrow(()=>validateRoutedIntent(intent,tools));
 });
 test('a file state goal must name the file being checked',()=>{
  const intent={kind:'task',reply:'',request:'Check the note',contextDependent:false,corrections:[],goal:{objective:'Check the note',resources:[],outcomes:[{id:'content',description:'Exact text',kind:'state',check:{tool:'files.inspect',field:'text',op:'equals',value:'hello'}}],permittedTools:['files.inspect']}};

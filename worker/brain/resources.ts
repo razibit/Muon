@@ -16,11 +16,35 @@ export function folderIdentityTerms(request:any,outcomes:any[]):string[]{
  return request.include.filter((term:string)=>!names.has(term.toLowerCase()));
 }
 
+// Only bind a profile name that the user actually supplied. A browser family
+// or an inferred account name is not a profile selection.
+export function explicitBrowserProfile(query:string,request:string,includes:string[]=[]){
+ const match=query.trim().match(/\bprofile\s+(?:named\s+)?["']?([^"']+?)["']?\s*$/i);
+ const mentioned=(value:string)=>{const escaped=value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');return !!value&&new RegExp('\\bprofile\\s+(?:named\\s+)?["\']?'+escaped+'(?=["\'\\s.,;!?]|$)','i').test(request);};
+ const names=match?[match[1].trim().replace(/[.,;!?]+$/,'')]:includes.map(s=>s.trim()).filter(mentioned);
+ if(names.length!==1||!mentioned(names[0]))return undefined;const name=names[0];
+ const channel=/\bchrome\b/i.test(query)?'chrome':/\b(?:edge|msedge)\b/i.test(query)?'msedge':undefined;
+ return {name,channel};
+}
+
 export async function resolveResources(task:Task,tools:ToolHost,store:Store,signal:AbortSignal){
  const context:ToolContext={taskId:task.id,signal,source:'agent',facts:{context:task.context},userAnswers:task.context.userAnswers||{},request:task.request};
  task.resources||=[];task.context.resources||={};
  for(const request of task.intent?.goal?.resources||[]){
-  if(request.kind==='browser')continue; // Existing browser coordinator resolves account/site identities at destination time.
+  if(request.kind==='browser'){
+   // Site/account selection stays deferred, but an explicitly named profile is
+   // a user constraint and must be resolved before any browser action.
+   const named=explicitBrowserProfile(request.query,task.request,request.include);if(!named)continue;
+   const profiles=(await tools.run('browser.profiles',{},context,true)).profiles as any[];
+   const matches=profiles.filter(p=>String(p.name||'').trim().toLowerCase()===named.name.toLowerCase()&&(!named.channel||p.channel===named.channel));
+   const connected=matches.filter(p=>p.connected),selected=task.context.resourceSelections?.[request.id];
+   const value=matches.find(p=>p.id===selected?.id)||(connected.length===1?connected[0]:matches.length===1?matches[0]:undefined);
+   if(!value)throw Object.assign(new Error(matches.length?`Which ${named.name} browser profile should I use?`:`The browser profile ${named.name} is unavailable.`),{code:'RESOURCE_REQUIRED',resource:request,choices:matches.map(p=>({label:`${p.name} · ${p.channel}${p.connected?' · connected':''}`,value:p})),notDispatched:true});
+   const binding:ResourceBinding={id:request.id,kind:request.kind,query:request.query,value,source:selected?'user':'observed',observedAt:Date.now()};
+   task.resources=task.resources.filter(v=>v.id!==binding.id).concat(binding);task.context.resources[binding.id]=binding;
+   const existing=task.context.resolvedBrowserProfileId;if(existing&&existing!==value.id)throw new Error('Multiple named browser profiles require explicit per-action selection.');
+   task.context.resolvedBrowserProfileId=value.id;continue;
+  }
   const entity=preferenceEntity(request.kind,request.query),preference=request.kind==='window'?{status:'unresolved'}:await store.call('memoryResolve',{entityId:entity.id,predicate:'default',taskId:task.id});
   let options:any[]=[];
   if(request.kind==='application')options=(await tools.run('apps.find',{query:request.query},context,true)).apps.map((v:any)=>({...v,id:v.id||v.target.toLowerCase()}));

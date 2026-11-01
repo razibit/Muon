@@ -11,6 +11,15 @@ export function observedNavigationEffects(task:Task,frameId:string,step:number,o
  return (task.context.unverified||[]).filter((effect:any)=>effect&&effect.frameId===frameId&&effect.step<step&&['browser.open','browser.navigate'].includes(effect.tool)&&sameObservedUrl(effect.args?.url,observation)).map((effect:any)=>effect.id);
 }
 
+/** Reconcile the specific guarded Canva creation only against a unique new editor tab. */
+export function observedCanvaCreationEffects(task:Task,step:number,observation:any,tabs:any){
+ const c=task.context.training?.canvaCreation;if(!c||observation?.securityChallenge===true||observation.profileId!==c.profileId||!Number.isSafeInteger(observation.tabId)||c.baselineTabIds.includes(observation.tabId)||!Array.isArray(tabs?.tabs))return [];
+ const isEditor=(url:string)=>{try{const u=new URL(url);return u.origin==='https://www.canva.com'&&/^\/design\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/edit\/?$/.test(u.pathname);}catch{return false;}};
+ const created=tabs.tabs.filter((t:any)=>t.profileId===c.profileId&&!c.baselineTabIds.includes(t.id)&&isEditor(t.url));
+ if(created.length!==1||created[0].id!==observation.tabId||created[0].url!==observation.url)return [];
+ return (task.context.unverified||[]).filter((e:any)=>e.step<step&&e.tool==='browser.act'&&e.args?.action==='click'&&e.args?.role==='link'&&e.args?.name==='Whiteboard Create new (opens in a new tab or window)').map((e:any)=>e.id);
+}
+
 export function verifyOutcome(task:Task,frame:Frame,node:Extract<GraphNode,{kind:'verify'}>,scope:any){
  const proof=frame.evidence?.[node.condition.ref.split('.')[1]];
  const source=frame.procedure.nodes.find(n=>n.id===proof?.nodeId);
