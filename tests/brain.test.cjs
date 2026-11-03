@@ -6,7 +6,7 @@ const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {Store}=require('../dist/worker/brain/store.cjs');
 const {Runtime}=require('../dist/worker/brain/runtime.cjs');
-const {Tools}=require('../dist/worker/brain/tools.cjs');
+const {Tools,trainingObservationSnapshot}=require('../dist/worker/brain/tools.cjs');
 const {validateGraph,validateBindings,bind,testPredicate,parseAnswer,accepts}=require('../dist/worker/brain/graph.cjs');
 const port=(name,type='string')=>({name,type,description:name});
 const ret=(values={},summary='Verified result')=>({id:'done',kind:'return',label:'Done',values,summary});
@@ -19,6 +19,17 @@ async function runtime(t,planner,custom={}){
  const retrieval={search:async()=>store.call('procedures'),index:async()=>{},close:async()=>{}};
  const brain=new Runtime(store,retrieval,planner,host,(event,data)=>events.push({event,data:JSON.parse(JSON.stringify(data))}));await brain.initialize();return {brain,store,events,calls,folder};
 }
+test('training observation snapshots are bounded, remove binary data, and redact secret fields',()=>{
+ const snapshot=trainingObservationSnapshot({value:'56',password:'hidden',nested:{access_token:'hidden',imageDataUrl:'data:image/png;base64,YWJj'}});assert.equal(snapshot.complete,true);assert.equal(snapshot.value.value,'56');assert.equal(snapshot.value.password,'[redacted]');assert.equal(snapshot.value.nested.access_token,'[redacted]');assert.equal(snapshot.value.nested.imageDataUrl.omitted,'binary-data-url');assert.ok(!JSON.stringify(snapshot).includes('YWJj'));
+ const long=trainingObservationSnapshot({text:'x'.repeat(70000)});assert.equal(long.complete,false);assert.ok(long.bytes>64000);assert.equal(long.preview.length,12000);assert.match(long.sha256,/^[a-f0-9]{64}$/);const circular={};circular.self=circular;assert.deepEqual(trainingObservationSnapshot(circular),{complete:false,reason:'not-json'});
+});
+test('agent training observations are traceable but cannot stand in for independent evidence',async t=>{
+ const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());const c={taskId:'trace-test',runId:'run',lessonId:'lesson-09',frameId:'frame',nodeId:'read',procedureId:'procedure',procedureVersion:1,signal:new AbortController().signal,source:'agent',userAnswers:{},facts:{}};
+ assert.deepEqual(await tools.run('data.measure',{text:'56 px'},c,true),{raw:'56 px',value:56,unit:'px'});await tools.run('data.measure',{text:'7'}, {...c,runId:undefined},true);const events=await store.call('eventsPage',{taskId:c.taskId,after:0,limit:20}),results=events.events.filter(e=>e.kind==='tool.result');assert.equal(results.length,2);assert.equal(results[0].content.observationClass,'agent');assert.equal(results[0].content.observation.value.value,56);assert.equal(results[0].content.nodeId,'read');assert.equal(results[1].content.observation,undefined);assert.equal(await store.call('trainingEvidenceGet',{id:results[0].content.observationId,taskId:c.taskId}),null);
+});
+test('the browser element tool preserves independently measured focus state',async t=>{
+ const {store,folder}=await storage(t),tools=new Tools(path.resolve(__dirname,'..'),folder,store,async()=>({}),async()=>{},()=>{});t.after(()=>tools.close());tools.browser.element=async()=>({role:'spinbutton',name:'Weight',value:'36',disabled:false,focused:false,bounds:{x:1,y:2,width:3,height:4},url:'https://example.test/',observedAt:Date.now()});const c={taskId:'focus-test',signal:new AbortController().signal,source:'agent',userAnswers:{},facts:{}};assert.equal((await tools.run('browser.element',{role:'spinbutton',name:'Weight'},c,true)).focused,false);
+});
 test('graphs reject dangling edges, unbounded exits, duplicate identities, wrong bindings and prototype traversal',()=>{
  assert.throws(()=>procedure([{id:'a',kind:'observe',label:'read',tool:'read',args:{},output:'x',next:'missing'}]),/Dangling/);
  assert.throws(()=>procedure([{id:'a',kind:'observe',label:'loop',tool:'read',args:{},output:'x',next:'a',maxVisits:3}]),/No reachable/);

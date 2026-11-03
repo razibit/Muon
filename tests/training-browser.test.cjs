@@ -1,6 +1,12 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {stableBrowserCapture,trainingBrowserTabs,resolveTrainingCanvaTab,waitForCreatedCanvaTab,observeCanvaSelection,prepareCanvaSelectionMove}=require('../dist/worker/brain/training-browser.cjs');
+const {stableBrowserCapture,trainingBrowserTabs,resolveTrainingCanvaTab,waitForCreatedCanvaTab,observeCanvaSelection,prepareCanvaSelectionMove,compareCanvaSelectionMove}=require('../dist/worker/brain/training-browser.cjs');
+
+test('selection movement requires the requested delta and unchanged geometry on the same viewport',()=>{
+ const before={x:1060,y:247,width:212,height:69,viewportWidth:1536,viewportHeight:639,url:'https://example.test/design',tabId:12,profileId:'hey',zoom:'77%',observedAt:100},move={before,dx:-135,dy:0},after={...before,x:925,observedAt:101};
+ assert.equal(compareCanvaSelectionMove(move,after).matches,true);assert.equal(compareCanvaSelectionMove(move,{...after,x:1060}).matches,false);assert.equal(compareCanvaSelectionMove(move,{...after,y:257}).matches,false);assert.equal(compareCanvaSelectionMove(move,{...after,width:220}).matches,false);
+ for(const changed of [{...after,tabId:13},{...after,profileId:'hi'},{...after,url:'https://other.test/'},{...after,viewportHeight:695},{...after,zoom:'100%'},{...after,observedAt:99}])assert.throws(()=>compareCanvaSelectionMove(move,changed),/not comparable/);
+});
 
 test('a fresh browser capture waits for the debugger viewport to settle',async()=>{
  const heights=[695,639,639],browser={capture:async()=>({tabId:12,url:'https://example.test/',width:1536,height:heights.shift()})},result=await stableBrowserCapture(browser,AbortSignal.timeout(1000),async()=>{});assert.equal(result.capture.height,639);assert.equal(result.attempts,3);assert.equal(result.changed,true);
@@ -28,9 +34,15 @@ test('selected Canva geometry is derived from fresh same-tab controls and the fr
  assert.equal((await observeCanvaSelection(browser,AbortSignal.timeout(1000),{...baseline,zoom:'75%'})).meetsTrainingTransform,false);
  await assert.rejects(observeCanvaSelection({...browser,capture:async()=>({url,tabId:99,width:1000,height:700})},AbortSignal.timeout(1000),baseline),/selected object or its editor changed/);
 });
+test('selection measurement rejects mixed viewport geometry and retries before using it',async()=>{
+ const url='https://www.canva.com/design/new/key/edit',page={url,tabId:12,profileId:'hey',text:'100%',snapshot:''},rect=(name,x,y)=>({name,role:'button',disabled:false,url,observedAt:1000,bounds:{x:x-5,y:y-5,width:10,height:10}});let reads=0,shots=0;
+ const browser={observe:async()=>page,capture:async()=>({url,tabId:12,width:1000,height:700,captureId:'shot-'+(++shots)}),element:async a=>{reads++;return a.name.includes('top left')?rect(a.name,175,reads===1?138:110):rect(a.name,325,260);}};
+ const measured=await observeCanvaSelection(browser,AbortSignal.timeout(1000));assert.equal(measured.y,110);assert.equal(measured.height,150);assert.equal(shots,4);assert.equal(reads,8);
+ let unstable=0;await assert.rejects(observeCanvaSelection({...browser,element:async a=>{unstable++;return a.name.includes('top left')?rect(a.name,175,unstable%4===1?138:110):rect(a.name,325,260);}},AbortSignal.timeout(1000)),/still changing/);
+});
 test('selection movement uses the current object bounds and a fresh capture',async()=>{
  const url='https://www.canva.com/design/new/key/edit',page={url,tabId:12,profileId:'hey',text:'100%',snapshot:'- button "Current color Bright red"\n- image "Vivid red, Heart"'},rect=(name,x,y)=>({name,role:'button',disabled:false,url,bounds:{x:x-5,y:y-5,width:10,height:10},observedAt:1000});let shots=0;
  const browser={observe:async()=>page,element:async a=>a.name.includes('top left')?rect(a.name,175,110):rect(a.name,325,260),capture:async()=>({captureId:'shot-'+(++shots),url,tabId:12,width:1000,height:700})};
- const prepared=await prepareCanvaSelectionMove(browser,{dx:60,dy:0},AbortSignal.timeout(1000),{width:200,height:200,centerX:200,viewportWidth:1000,viewportHeight:700});assert.equal(prepared.args.action,'drag');assert.equal(prepared.args.captureId,'shot-2');assert.equal(prepared.args.points.length,13);assert.ok(Math.abs(prepared.args.points[0].x-212.5/999*1000)<.001);assert.ok(Math.abs(prepared.args.points.at(-1).x-272.5/999*1000)<.001);assert.equal(prepared.capture.tabId,12);
+ const prepared=await prepareCanvaSelectionMove(browser,{dx:60,dy:0},AbortSignal.timeout(1000),{width:200,height:200,centerX:200,viewportWidth:1000,viewportHeight:700});assert.equal(prepared.args.action,'drag');assert.equal(prepared.args.captureId,'shot-3');assert.equal(prepared.args.points.length,13);assert.ok(Math.abs(prepared.args.points[0].x-212.5/999*1000)<.001);assert.ok(Math.abs(prepared.args.points.at(-1).x-272.5/999*1000)<.001);assert.equal(prepared.capture.tabId,12);
  await assert.rejects(prepareCanvaSelectionMove(browser,{dx:0,dy:0},AbortSignal.timeout(1000)),e=>e.notDispatched);await assert.rejects(prepareCanvaSelectionMove({...browser,observe:async()=>({...page,snapshot:''})},{dx:60,dy:0},AbortSignal.timeout(1000),{}),/Select the training heart/);
 });

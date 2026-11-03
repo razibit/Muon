@@ -2,6 +2,24 @@ import path from 'node:path';
 type Rectangle={x:number;y:number;width:number;height:number};
 type GridSpec={rows:number;columns:number;originX:number;originY:number;width:number;height:number;gapX:number;gapY:number;tolerance:number};
 
+/** A new practice may use a parent screenshot or an appropriately reviewed
+ * child screenshot, never an unrelated lesson's image. */
+export function reviewedPracticeBaseline(parent:any,source:any,baseline:any,assessments:any[]){
+ if(!parent||!source||!baseline||baseline.task_id!==source.id||baseline.tool!=='browser.capture')return false;
+ if(source.id===parent.id)return true;
+ const p=parent.context?.training?.canvaEditing,s=source.context?.training?.canvaEditing;
+ const bound=['paused','completed'].includes(source.status)&&!source.pendingAction&&source.context?.training?.environment==='live'&&source.context?.training?.lessonId==='lesson-09'&&s?.parentTaskId===parent.id&&s.profileId===p?.profileId&&s.tabId===p?.tabId&&s.designUrl===p?.designUrl;if(!bound)return false;
+ if(s.exercise==='pen-settings'){
+  const effects=source.context?.completedEffects,at=Date.parse(baseline.created),started=Date.parse(source.createdAt),safe=(e:any)=>e.tool==='browser.select'&&e.args?.tabId===s.tabId&&(!e.args.profileId||e.args.profileId===s.profileId)||e.tool==='browser.open'&&e.args?.url===s.designUrl&&e.args.requireExisting!==false||e.tool==='browser.act'&&(e.args?.action==='click'&&e.args.role==='button'&&['Draw','Pen','Settings'].includes(e.args.name)||e.args?.role==='spinbutton'&&e.args.name==='Weight'&&(e.args.action==='fill'&&String(e.args.value)===String(s.targetWeight)||e.args.action==='press'&&['Tab','Enter'].includes(e.args.value)));
+  return source.status==='paused'&&Array.isArray(effects)&&effects.every(safe)&&Number.isFinite(at)&&Number.isFinite(started)&&at>=started;
+ }
+ if(s.exercise!=='stroke-practice')return false;
+ const failedReview=Array.isArray(assessments)&&assessments.some(a=>a.passed===false&&Array.isArray(a.checks)&&a.checks.some((c:any)=>c.id==='practice-visible'&&c.passed===false&&c.source==='screenshot'&&c.evidenceId===baseline.id));
+ const passedReview=source.status==='completed'&&Array.isArray(assessments)&&assessments.some(a=>a.passed===true&&Array.isArray(a.checks)&&a.checks.some((c:any)=>c.id==='practice-visible'&&c.passed===true&&c.source==='screenshot'&&c.evidenceId===baseline.id));
+ const effects=source.context?.completedEffects,unverified=source.context?.unverified,at=Date.parse(baseline.created),started=Date.parse(source.createdAt),clean=Array.isArray(effects)&&Array.isArray(unverified)&&unverified.length===0&&effects.every((e:any)=>e.tool==='browser.select'&&e.args?.tabId===s.tabId&&(!e.args.profileId||e.args.profileId===s.profileId))&&Number.isFinite(at)&&Number.isFinite(started)&&at>=started;
+ return source.status==='paused'&&(failedReview||clean)||passedReview;
+}
+
 /** Infer selected-object geometry from its two observed Canva resize handles. */
 export function canvaSelectionGeometry(topLeft:any,bottomRight:any){
  const valid=(v:any,name:string)=>v?.role==='button'&&v.name===name&&v.disabled===false&&v.bounds&&[v.bounds.x,v.bounds.y,v.bounds.width,v.bounds.height,v.observedAt].every(Number.isFinite)&&v.bounds.width>0&&v.bounds.height>0;
@@ -10,6 +28,16 @@ export function canvaSelectionGeometry(topLeft:any,bottomRight:any){
  if(right<=x||bottom<=y)return null;return {x,y,width:right-x,height:bottom-y,centerX:(x+right)/2,centerY:(y+bottom)/2};
 }
 export function canvaZoom(page:any){const matches=[...new Set(String(page?.text||'').split(/\r?\n/).map((s:string)=>s.trim()).filter((s:string)=>/^\d+(?:\.\d+)?%$/.test(s)))];return matches.length===1?matches[0]:'';}
+
+/** A resized post-stroke screenshot needs a separate trainer comparison plus
+ * the bound, unchanged-zoom before/after observations and action capture. */
+export function validateResizedPracticeReview(task:any,review:any,shot:any,baselineShot:any,baselinePage:any,currentPage:any){
+ const training=task.context?.training,c=training?.canvaEditing,r=c?.practiceRegion,action=training?.practiceActionCapture,strokes=(task.context?.completedEffects||[]).filter((e:any)=>e.tool==='browser.pointer'&&e.args?.action==='stroke'),after=shot?.content,before=baselineShot?.content,oldPage=baselinePage?.content,newPage=currentPage?.content;
+ if(training?.environment!=='live'||training.lessonId!=='lesson-09'||c?.exercise!=='stroke-practice'||!r||!review||review.completeStroke!==true||review.previousObjectsPreserved!==true||typeof review.note!=='string'||review.note.trim().length<40||review.note.length>2000||review.baselinePageEvidenceId!==baselinePage?.id||baselineShot?.id!==c.baselineEvidenceId||baselineShot?.task_id!==c.baselineTaskId||baselinePage?.task_id!==c.baselineTaskId||baselineShot.tool!=='browser.capture'||baselinePage.tool!=='browser.observe'||shot?.tool!=='browser.capture'||currentPage?.tool!=='browser.observe')return false;
+ if(!before||!after||!oldPage||!newPage||before.url!==c.designUrl||after.url!==c.designUrl||oldPage.url!==c.designUrl||newPage.url!==c.designUrl||before.tabId!==c.tabId||after.tabId!==c.tabId||oldPage.tabId!==c.tabId||newPage.tabId!==c.tabId||oldPage.profileId!==c.profileId||newPage.profileId!==c.profileId||oldPage.securityChallenge===true||newPage.securityChallenge===true||before.width!==r.width||before.height!==r.height||![before.width,before.height,after.width,after.height,before.observedAt,after.observedAt,oldPage.observedAt,newPage.observedAt].every(Number.isFinite)||after.width<512||after.height<384||Math.abs(after.width-before.width)>before.width*.2||Math.abs(after.height-before.height)>before.height*.2||Math.abs(oldPage.observedAt-before.observedAt)>30000||Math.abs(newPage.observedAt-after.observedAt)>30000||!canvaZoom(oldPage)||canvaZoom(oldPage)!==canvaZoom(newPage))return false;
+ const started=Date.parse(training.startedAt),baselineAt=Date.parse(baselineShot.created),pageAt=Date.parse(baselinePage.created);if(![started,baselineAt,pageAt].every(Number.isFinite)||baselineAt>started||pageAt>started||strokes.length!==1||!action||action.captureId!==strokes[0].args.captureId||action.tabId!==c.tabId||action.url!==c.designUrl||action.width!==r.width||action.height!==r.height)return false;
+ const points=strokes[0].args.points;return Array.isArray(points)&&points.length>=2&&points.every((p:any)=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=r.left&&p.x<=r.right&&p.y>=r.top&&p.y<=r.bottom)&&validateLessonEvidence(task,'practice-saved',currentPage);
+}
 
 /** Compare observed objects with the frozen grid spec, including counts and gaps. */
 export function evaluateGrid(items:Rectangle[],spec:GridSpec){
@@ -92,6 +120,18 @@ export function validateLessonEvidence(task:any,criterion:string,evidence:any){
  if(lesson==='lesson-09'&&criterion==='selection-bounds'){
   const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='select-stroke'&&evidence.tool==='browser.selection'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&[result.x,result.y,result.width,result.height,result.observedAt].every(Number.isFinite)&&result.width>0&&result.height>0;
  }
+ if(lesson==='lesson-09'&&criterion==='pen-page'){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='pen-settings'&&evidence.tool==='browser.controlState'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&result.role==='button'&&result.name==='Pen'&&result.disabled===false&&result.pressed===true&&Number.isFinite(result.observedAt);
+ }
+ if(lesson==='lesson-09'&&criterion==='pen-weight'){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='pen-settings'&&evidence.tool==='browser.element'&&result.url===c.designUrl&&result.role==='spinbutton'&&result.name==='Weight'&&result.disabled===false&&result.focused===false&&typeof result.value==='string'&&result.value.trim()===String(c.targetWeight)&&Number.isFinite(result.observedAt);
+ }
+ if(lesson==='lesson-09'&&criterion==='practice-visible'){
+  const c=task.context?.training?.canvaEditing,r=c?.practiceRegion,effects=task.context?.completedEffects||[],strokes=effects.filter((e:any)=>e.tool==='browser.pointer'&&e.args?.action==='stroke');return !!c&&c.exercise==='stroke-practice'&&!!r&&evidence.tool==='browser.capture'&&result.tabId===c.tabId&&result.url===c.designUrl&&result.width===r.width&&result.height===r.height&&Number.isFinite(result.observedAt)&&strokes.length===1&&Array.isArray(strokes[0].args.points)&&strokes[0].args.points.length>=2&&strokes[0].args.points.every((p:any)=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=r.left&&p.x<=r.right&&p.y>=r.top&&p.y<=r.bottom);
+ }
+ if(lesson==='lesson-09'&&criterion==='practice-saved'){
+  const c=task.context?.training?.canvaEditing;return !!c&&c.exercise==='stroke-practice'&&evidence.tool==='browser.observe'&&result.profileId===c.profileId&&result.tabId===c.tabId&&result.url===c.designUrl&&result.securityChallenge!==true&&Number.isFinite(result.observedAt)&&typeof result.snapshot==='string'&&/^- menuitem "All changes saved"$/m.test(result.snapshot);
+ }
  if(lesson==='lesson-08'&&['selection-top-left','selection-bottom-right'].includes(criterion)){
   const c=task.context?.training?.canvaEditing,expected=criterion==='selection-top-left'?'Resize selection from top left corner':'Resize selection from bottom right corner';return !!c&&evidence.tool==='browser.element'&&result.url===c.designUrl&&result.role==='button'&&result.name===expected&&result.disabled===false&&result.bounds&&[result.bounds.x,result.bounds.y,result.bounds.width,result.bounds.height,result.observedAt].every(Number.isFinite)&&result.bounds.width>0&&result.bounds.height>0;
  }
@@ -107,6 +147,12 @@ export function validateLessonEvidence(task:any,criterion:string,evidence:any){
 /** Both Notepad observations must concern the same live window and process. */
 export function validateLessonEvidenceSet(task:any,evidence:Record<string,any>){
  const training=task.context?.training;
+ if(training?.lessonId==='lesson-09'&&training.canvaEditing?.exercise==='pen-settings'){
+  const page=evidence['pen-page']?.content,weight=evidence['pen-weight']?.content;return !!page&&!!weight&&Number.isFinite(page.observedAt)&&Number.isFinite(weight.observedAt)&&Math.abs(page.observedAt-weight.observedAt)<=30000&&page.url===weight.url;
+ }
+ if(training?.lessonId==='lesson-09'&&training.canvaEditing?.exercise==='stroke-practice'){
+  const page=evidence['practice-saved']?.content,shot=evidence['practice-visible']?.content;return !!page&&!!shot&&page.url===shot.url&&page.tabId===shot.tabId&&Number.isFinite(page.observedAt)&&Number.isFinite(shot.observedAt)&&Math.abs(page.observedAt-shot.observedAt)<=30000;
+ }
  if(training?.lessonId==='lesson-08'&&training.canvaEditing?.resizeMoveBaseline){
   const before=training.canvaEditing.resizeMoveBaseline,top=evidence['selection-top-left']?.content,bottom=evidence['selection-bottom-right']?.content,after=canvaSelectionGeometry(top,bottom),shot=evidence['heart-visible']?.content,color=evidence['heart-color']?.content;
   const sameView=shot?.width===before.viewportWidth&&(shot?.height===before.viewportHeight||!!before.zoom&&canvaZoom(color)===before.zoom);

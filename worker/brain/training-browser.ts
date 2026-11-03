@@ -14,11 +14,27 @@ export async function stableBrowserCapture(browser:any,signal:AbortSignal,wait=(
 
 /** Observe the selected Canva object using its accessible resize handles. */
 export async function observeCanvaSelection(browser:any,signal:AbortSignal,baseline?:any){
- const page=await browser.observe({},signal),top=await browser.element({role:'button',name:'Resize selection from top left corner'},signal),bottom=await browser.element({role:'button',name:'Resize selection from bottom right corner'},signal),shot=await browser.capture(signal),bounds=canvaSelectionGeometry(top,bottom);
- if(!bounds||!page.url||page.url!==top.url||page.url!==shot.url||!Number.isSafeInteger(page.tabId)||shot.tabId!==page.tabId)throw Object.assign(new Error('The selected object or its editor changed; observe it again.'),{notDispatched:true});
- const redHeart=/^- image "(?:Bright red|Vivid red), Heart"$/m.test(String(page.snapshot||''))&&/^- button "Current color (?:Bright red|Vivid red)"$/m.test(String(page.snapshot||'')),zoom=canvaZoom(page);
- const sameView=!!baseline&&shot.width===baseline.viewportWidth&&(shot.height===baseline.viewportHeight||!!baseline.zoom&&zoom===baseline.zoom);
- return {...bounds,url:page.url,tabId:page.tabId,profileId:page.profileId,viewportWidth:shot.width,viewportHeight:shot.height,zoom,redHeart,observedAt:Date.now(),...(baseline?{widthRatio:bounds.width/baseline.width,heightRatio:bounds.height/baseline.height,shiftX:bounds.centerX-baseline.centerX,meetsTrainingTransform:!!(sameView&&redHeart&&bounds.width<=baseline.width*.9&&bounds.height<=baseline.height*.9&&bounds.centerX>=baseline.centerX+40)}:{})};
+ const fail=(message:string)=>Object.assign(new Error(message),{notDispatched:true}),handle=(name:string)=>browser.element({role:'button',name},signal),topName='Resize selection from top left corner',bottomName='Resize selection from bottom right corner';
+ for(let attempt=0;attempt<3;attempt++){
+  signal.throwIfAborted();const page=await browser.observe({},signal),first=await browser.capture(signal),top=await handle(topName),bottom=await handle(bottomName),second=await browser.capture(signal),topAgain=await handle(topName),bottomAgain=await handle(bottomName),bounds=canvaSelectionGeometry(topAgain,bottomAgain);
+  const sameHandle=(a:any,b:any)=>a?.url===b?.url&&a?.disabled===false&&b?.disabled===false&&['x','y','width','height'].every(k=>Number.isFinite(a?.bounds?.[k])&&Number.isFinite(b?.bounds?.[k])&&Math.abs(a.bounds[k]-b.bounds[k])<=1);
+  if(!page.url||!Number.isSafeInteger(page.tabId)||[first,second].some(s=>s.url!==page.url||s.tabId!==page.tabId)||[top,bottom,topAgain,bottomAgain].some(h=>h.url!==page.url))throw fail('The selected object or its editor changed; observe it again.');
+  if(!bounds||![first.width,first.height,second.width,second.height].every((n:any)=>Number.isFinite(n)&&n>0)||first.width!==second.width||first.height!==second.height||!sameHandle(top,topAgain)||!sameHandle(bottom,bottomAgain))continue;
+  const redHeart=/^- image "(?:Bright red|Vivid red), Heart"$/m.test(String(page.snapshot||''))&&/^- button "Current color (?:Bright red|Vivid red)"$/m.test(String(page.snapshot||'')),zoom=canvaZoom(page),sameView=!!baseline&&second.width===baseline.viewportWidth&&(second.height===baseline.viewportHeight||!!baseline.zoom&&zoom===baseline.zoom);
+  return {...bounds,url:page.url,tabId:page.tabId,profileId:page.profileId,viewportWidth:second.width,viewportHeight:second.height,zoom,redHeart,observedAt:Date.now(),...(baseline?{widthRatio:bounds.width/baseline.width,heightRatio:bounds.height/baseline.height,shiftX:bounds.centerX-baseline.centerX,meetsTrainingTransform:!!(sameView&&redHeart&&bounds.width<=baseline.width*.9&&bounds.height<=baseline.height*.9&&bounds.centerX>=baseline.centerX+40)}:{})};
+ }
+ throw fail('The selection or viewport is still changing; inspect it again.');
+}
+
+/** Compare a new independent selection measurement with the measurement made
+ * immediately before a guarded move. Screen coordinates are only comparable
+ * on the same page, tab, profile, viewport and zoom. */
+export function compareCanvaSelectionMove(move:any,after:any){
+ const before=move?.before,dx=move?.dx,dy=move?.dy,fields=['x','y','width','height','viewportWidth','viewportHeight','observedAt'];
+ const valid=before&&after&&fields.every(k=>Number.isFinite(before[k])&&Number.isFinite(after[k]))&&Number.isSafeInteger(before.tabId)&&before.tabId===after.tabId&&typeof before.profileId==='string'&&before.profileId&&before.profileId===after.profileId&&typeof before.url==='string'&&before.url===after.url&&before.viewportWidth===after.viewportWidth&&before.viewportHeight===after.viewportHeight&&typeof before.zoom==='string'&&before.zoom&&before.zoom===after.zoom&&after.observedAt>=before.observedAt&&before.width>0&&before.height>0&&after.width>0&&after.height>0&&Number.isFinite(dx)&&Number.isFinite(dy)&&Math.abs(dx)<=300&&Math.abs(dy)<=300&&Math.abs(dx)+Math.abs(dy)>=1;
+ if(!valid)throw new Error('The selection measurements are not comparable.');
+ const deltaX=after.x-before.x,deltaY=after.y-before.y,widthChange=after.width-before.width,heightChange=after.height-before.height,tolerance=(n:number)=>Math.max(3,Math.abs(n)*.05);
+ return {deltaX,deltaY,widthChange,heightChange,matches:Math.abs(deltaX-dx)<=tolerance(dx)&&Math.abs(deltaY-dy)<=tolerance(dy)&&Math.abs(widthChange)<=3&&Math.abs(heightChange)<=3,url:after.url,tabId:after.tabId,profileId:after.profileId,observedAt:after.observedAt};
 }
 
 /** Resolve a move into fresh capture-relative points inside the selected object. */
